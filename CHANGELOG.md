@@ -14,6 +14,25 @@ All notable changes to this project are documented in this file. Format follows
   could run provisioning operations — Wi-Fi credentials, static IP, DHCP —
   under another peer's authenticated session.
 
+### Changed
+
+- Desktop app discovery: the device key file is a visible field that says
+  whether the file exists, the remembered device is shown in the list as "Last
+  used", the Connect button names its target, Enter or a double-click on a
+  device connects, and a missing or wrong-sized key is explained in plain words
+  with focus moved to the field.
+- Desktop app workspace: a Refresh button with the time of the last read, a
+  short follow-up poll while an interface waits for a DHCP lease, an automatic
+  Wi-Fi scan when the Wi-Fi tab is first opened, a show/hide control on the
+  Wi-Fi password, and an IPv4 confirmation that states the interface and the
+  old and new configuration.
+- Desktop app wording and legibility: "Device ID", "Device key file" and "IP
+  address and prefix length" replace the protocol terms, counts are pluralised,
+  an empty scan says what to check, control borders meet 3:1 contrast, selected
+  rows are labelled as well as tinted, and the success toast can be dismissed.
+- The desktop app stops resizing its own window height once you resize it by
+  hand.
+
 ### Fixed
 
 - The BLE client (CLI and desktop app) no longer gets stuck one reply behind

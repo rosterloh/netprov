@@ -1,15 +1,18 @@
 use crate::operations::{
-    DeviceSnapshot, InterfaceSnapshot, IpChange, SharedClient, StaticIpv4Form, StaticIpv4Invalid,
-    apply_ip_config, connect_selected_wifi, dedupe_wifi_networks, fetch_snapshot,
-    mutation_failure_message, prepare_ip_change, replace_interface_config, scan_wifi,
-    sort_wifi_networks, static_ipv4_invalid_fields, wifi_password_too_short,
+    DeviceSnapshot, InterfaceSnapshot, IpChange, Ipv4Change, SharedClient, StaticIpv4Form,
+    StaticIpv4Invalid, apply_ip_config, awaiting_lease, connect_selected_wifi,
+    dedupe_wifi_networks, fetch_snapshot, mutation_failure_message, prepare_ip_change,
+    replace_interface_config, scan_wifi, sort_wifi_networks, static_ipv4_invalid_fields,
+    wifi_password_too_short,
 };
 use dioxus::prelude::*;
-use netprov_protocol::{IfaceState, IfaceType, Ipv4Method, Security, WifiNetwork};
+use netprov_protocol::{IfaceState, IfaceType, IpConfig, Ipv4Method, Security, WifiNetwork};
 use std::rc::Rc;
 use std::time::Duration;
 
-const TOAST_DURATION: Duration = Duration::from_secs(5);
+const TOAST_DURATION: Duration = Duration::from_secs(10);
+const LEASE_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const LEASE_POLL_ATTEMPTS: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ActiveTab {
@@ -51,16 +54,33 @@ fn adjacent_tab(tab: ActiveTab, direction: TabDirection) -> ActiveTab {
     }
 }
 
-fn wifi_status_message(operation: WifiOperation, ssid: Option<&str>, count: usize) -> String {
+fn wifi_status_message(
+    operation: WifiOperation,
+    ssid: Option<&str>,
+    count: usize,
+    scanned: bool,
+) -> String {
     match operation {
         WifiOperation::Scanning => "Scanning for Wi-Fi networks…".into(),
         WifiOperation::Connecting => format!("Connecting to {}…", ssid.unwrap_or("Wi-Fi")),
+        WifiOperation::Idle if count == 0 && scanned => {
+            "No networks found. Move the device closer to an access point and scan again.".into()
+        }
         WifiOperation::Idle if count == 0 => "Scan to find nearby networks.".into(),
-        WifiOperation::Idle => format!("{count} networks found"),
+        WifiOperation::Idle => format!("{} found", count_of(count, "network", "networks")),
     }
 }
 
-fn focus_mounted(element: Option<Rc<MountedData>>) {
+/// "No networks", "1 network", "3 networks".
+pub(crate) fn count_of(count: usize, one: &str, many: &str) -> String {
+    match count {
+        0 => format!("No {many}"),
+        1 => format!("1 {one}"),
+        _ => format!("{count} {many}"),
+    }
+}
+
+pub(crate) fn focus_mounted(element: Option<Rc<MountedData>>) {
     if let Some(element) = element {
         spawn(async move {
             let _ = element.set_focus(true).await;
@@ -97,19 +117,48 @@ impl Toast {
     }
 }
 
-/// Refetches what a mutation's reply does not carry: a new lease, link state.
-// shortcut: one refetch as soon as the change converges, so a DHCP lease that
-// lands later is still missed; poll until an address appears if that shows up.
-async fn refresh_snapshot(
-    client: SharedClient,
-    mut snapshot: Signal<Option<DeviceSnapshot>>,
-) -> Result<(), String> {
-    let next = fetch_snapshot(client).await?;
-    // A disconnect may have cleared it while this waited for the client.
-    if snapshot.peek().is_some() {
-        snapshot.set(Some(next));
+/// What the panels share about the connected device.
+#[derive(Clone, Copy, PartialEq)]
+struct DeviceState {
+    snapshot: Signal<Option<DeviceSnapshot>>,
+    updated_at: Signal<Option<String>>,
+}
+
+impl DeviceState {
+    /// Refetches what a mutation's reply does not carry: a new lease, link state.
+    async fn refresh(mut self, client: SharedClient) -> Result<(), String> {
+        let next = fetch_snapshot(client).await?;
+        // A disconnect may have cleared it while this waited for the client.
+        if self.snapshot.peek().is_some() {
+            self.snapshot.set(Some(next));
+            self.stamp().await;
+        }
+        Ok(())
     }
-    Ok(())
+
+    /// The webview formats the time, so it follows the user's locale without
+    /// a date dependency.
+    async fn stamp(mut self) {
+        if let Ok(time) = document::eval("return new Date().toLocaleTimeString();").await
+            && let Some(time) = time.as_str()
+        {
+            self.updated_at.set(Some(time.to_string()));
+        }
+    }
+
+    /// A DHCP lease can land after the change itself has converged.
+    async fn follow_lease(self, client: SharedClient) {
+        for _ in 0..LEASE_POLL_ATTEMPTS {
+            let waiting = self.snapshot.peek().as_ref().is_some_and(awaiting_lease);
+            if !waiting {
+                return;
+            }
+            tokio::time::sleep(LEASE_POLL_INTERVAL).await;
+            if self.refresh(client.clone()).await.is_err() {
+                return;
+            }
+        }
+    }
 }
 
 fn stale_state_message(err: &str) -> String {
@@ -134,6 +183,13 @@ pub(crate) fn Dashboard(
         message: use_signal(|| None),
         generation: use_signal(|| 0),
     };
+    let device = DeviceState {
+        snapshot,
+        updated_at: use_signal(|| None),
+    };
+    let mut refreshing = use_signal(|| false);
+    let mut refresh_error = use_signal(|| None::<String>);
+    use_future(move || device.stamp());
     let mut overview_tab_element = use_signal(|| None::<Rc<MountedData>>);
     let mut wifi_tab_element = use_signal(|| None::<Rc<MountedData>>);
     let mut interfaces_tab_element = use_signal(|| None::<Rc<MountedData>>);
@@ -169,6 +225,18 @@ pub(crate) fn Dashboard(
         .filter(|snapshot| !snapshot.config.addresses.is_empty())
         .count();
     let toast_text = (toast.message)().unwrap_or_default();
+    let updated_text = (device.updated_at)()
+        .map(|time| format!("Updated {time}"))
+        .unwrap_or_default();
+    let refreshing_view = refreshing();
+    let refresh_error_view = refresh_error();
+    let wifi_connected = current_ssid.is_some();
+    let setup_done = wifi_connected && configured_interfaces > 0;
+    let configured_text = match configured_interfaces {
+        0 => "No interface has an address yet".to_string(),
+        1 => "1 interface has an address".to_string(),
+        count => format!("{count} interfaces have an address"),
+    };
 
     let navigate_tabs = move |event: KeyboardEvent| {
         let direction = match event.key() {
@@ -186,6 +254,25 @@ pub(crate) fn Dashboard(
         });
     };
 
+    let refresh = move |_| {
+        if refreshing() {
+            return;
+        }
+        let Some(client) = client() else {
+            return;
+        };
+        refreshing.set(true);
+        refresh_error.set(None);
+        spawn(async move {
+            if let Err(err) = device.refresh(client).await {
+                refresh_error.set(Some(format!(
+                    "The device state could not be refreshed: {err}"
+                )));
+            }
+            refreshing.set(false);
+        });
+    };
+
     rsx! {
         section { id: "workspace-view",
         // `inert` is not in the interpreter's boolean-attribute list, so a
@@ -199,16 +286,32 @@ pub(crate) fn Dashboard(
                 p { class: "mono muted", "{device_detail}" }
             }
             div { class: "device-actions",
-                span { class: "status success",
+                span { class: if disconnecting { "status" } else { "status success" },
                     if disconnecting { "Disconnecting…" } else { "Secure connection" }
+                }
+                span { class: "muted updated", "{updated_text}" }
+                button {
+                    class: "secondary",
+                    r#type: "button",
+                    disabled: refreshing_view || disconnecting,
+                    onclick: refresh,
+                    if refreshing_view { "Refreshing…" } else { "Refresh" }
                 }
                 button {
                     class: "secondary",
                     r#type: "button",
                     disabled: disconnecting,
                     onclick: move |_| ondisconnect.call(()),
-                    if disconnecting { "Disconnecting…" } else { "Disconnect" }
+                    "Disconnect"
                 }
+            }
+        }
+
+        if let Some(message) = refresh_error_view {
+            div {
+                class: "message error",
+                role: "alert",
+                "{message}"
             }
         }
 
@@ -321,7 +424,7 @@ pub(crate) fn Dashboard(
                 }
                 aside { class: "panel",
                     p { class: "eyebrow", "Setup progress" }
-                    h2 { "Ready to configure" }
+                    h2 { if setup_done { "Setup complete" } else { "Ready to configure" } }
                     ul { class: "checklist",
                         li {
                             span { class: "checkmark", aria_hidden: "true", "✓" }
@@ -368,19 +471,24 @@ pub(crate) fn Dashboard(
                                 strong { "IPv4 configuration" }
                                 small {
                                     class: "muted",
-                                    "{configured_interfaces} interfaces have an address"
+                                    "{configured_text}"
                                 }
                             }
                         }
                     }
                     button {
-                        class: "primary",
+                        class: if setup_done { "secondary" } else { "primary" },
                         r#type: "button",
                         onclick: move |_| {
-                            active_tab.set(ActiveTab::Wifi);
-                            focus_mounted(wifi_tab_element.cloned());
+                            if wifi_connected {
+                                active_tab.set(ActiveTab::Interfaces);
+                                focus_mounted(interfaces_tab_element.cloned());
+                            } else {
+                                active_tab.set(ActiveTab::Wifi);
+                                focus_mounted(wifi_tab_element.cloned());
+                            }
                         },
-                        "Continue setup"
+                        if wifi_connected { "Configure interfaces" } else { "Set up Wi-Fi" }
                     }
                 }
             }
@@ -388,7 +496,7 @@ pub(crate) fn Dashboard(
 
         WifiPanel {
             client,
-            snapshot,
+            device,
             toast,
             active: wifi_active,
             current_ssid: current_ssid.clone(),
@@ -397,7 +505,7 @@ pub(crate) fn Dashboard(
 
         InterfacesPanel {
             client,
-            snapshot,
+            device,
             toast,
             ip_operation,
             active: interfaces_active,
@@ -405,12 +513,17 @@ pub(crate) fn Dashboard(
             interfaces: interfaces_view,
         }
 
-        // One persistent live region whose text changes, as in `ScanStatus`.
-        div {
-            class: if toast_text.is_empty() { "toast toast-empty" } else { "toast" },
-            role: "status",
-            aria_live: "polite",
-            "{toast_text}"
+        div { class: if toast_text.is_empty() { "toast toast-empty" } else { "toast" },
+            // One persistent live region whose text changes, as in `ScanStatus`.
+            span { role: "status", aria_live: "polite", "{toast_text}" }
+            if !toast_text.is_empty() {
+                button {
+                    class: "quiet",
+                    r#type: "button",
+                    onclick: move |_| toast.clear(),
+                    "Dismiss"
+                }
+            }
         }
         }
     }
@@ -419,9 +532,9 @@ pub(crate) fn Dashboard(
 #[component]
 fn WifiPanel(
     client: Signal<Option<SharedClient>>,
-    mut snapshot: Signal<Option<DeviceSnapshot>>,
+    device: DeviceState,
     toast: Toast,
-    active: bool,
+    active: ReadSignal<bool>,
     current_ssid: Option<String>,
 ) -> Element {
     let mut wifi_networks = use_signal(Vec::<WifiNetwork>::new);
@@ -430,12 +543,19 @@ fn WifiPanel(
     let mut wifi_operation = use_signal(|| WifiOperation::Idle);
     let mut wifi_error = use_signal(|| None::<String>);
     let mut password_too_short = use_signal(|| false);
+    let mut show_password = use_signal(|| false);
+    let mut scanned = use_signal(|| false);
+    let mut auto_scan_started = use_signal(|| false);
+    let mut password_element = use_signal(|| None::<Rc<MountedData>>);
+    let mut snapshot = device.snapshot;
 
     let wifi_networks_view = wifi_networks();
     let selected_bssid_view = selected_bssid();
     let wifi_password_view = wifi_password();
     let wifi_error_view = wifi_error();
     let wifi_password_invalid = password_too_short();
+    let show_password_view = show_password();
+    let scanned_view = scanned();
     let wifi_operation_view = wifi_operation();
     let wifi_is_busy = wifi_operation_view != WifiOperation::Idle;
     let wifi_is_scanning = wifi_operation_view == WifiOperation::Scanning;
@@ -476,14 +596,16 @@ fn WifiPanel(
             .as_ref()
             .map(|network| network.ssid.as_str()),
         wifi_networks_view.len(),
+        scanned_view,
     );
 
-    let scan = move |_| {
-        // `disabled` only lands with the next render; a queued click can beat it.
-        if wifi_operation() != WifiOperation::Idle {
+    let start_scan = use_callback(move |()| {
+        // `disabled` only lands with the next render; a queued click can beat
+        // it. Peeks, so the effect below does not subscribe to what this writes.
+        if *wifi_operation.peek() != WifiOperation::Idle {
             return;
         }
-        let Some(client) = client() else {
+        let Some(client) = client.peek().clone() else {
             return;
         };
         wifi_operation.set(WifiOperation::Scanning);
@@ -497,12 +619,21 @@ fn WifiPanel(
                     dedupe_wifi_networks(&mut networks);
                     wifi_networks.set(networks);
                     selected_bssid.set(None);
+                    scanned.set(true);
                 }
                 Err(err) => wifi_error.set(Some(err)),
             }
             wifi_operation.set(WifiOperation::Idle);
         });
-    };
+    });
+
+    // Scan the first time the tab is opened, as the device list does on launch.
+    use_effect(move || {
+        if active() && !*auto_scan_started.peek() {
+            auto_scan_started.set(true);
+            start_scan.call(());
+        }
+    });
 
     let connect_wifi = move |event: FormEvent| {
         event.prevent_default();
@@ -542,15 +673,17 @@ fn WifiPanel(
                             snapshot.wifi_status = status;
                         }
                     });
-                    if let Err(err) = refresh_snapshot(client, snapshot).await {
+                    if let Err(err) = device.refresh(client.clone()).await {
                         wifi_error.set(Some(stale_state_message(&err)));
                     }
                     wifi_password.set(String::new());
+                    show_password.set(false);
                     toast.show(format!("Connected to {ssid}"));
                 }
                 Err(err) => wifi_error.set(Some(mutation_failure_message("Wi-Fi connection", err))),
             }
             wifi_operation.set(WifiOperation::Idle);
+            device.follow_lease(client).await;
         });
     };
 
@@ -559,7 +692,7 @@ fn WifiPanel(
             id: "wifi-panel",
             role: "tabpanel",
             aria_labelledby: "wifi-tab",
-            hidden: !active,
+            hidden: !active(),
             div { class: "network-layout",
                 div { class: "panel",
                     div { class: "panel-heading",
@@ -571,8 +704,14 @@ fn WifiPanel(
                             class: "secondary",
                             r#type: "button",
                             disabled: wifi_is_busy,
-                            onclick: scan,
-                            if wifi_is_scanning { "Scanning…" } else { "Scan" }
+                            onclick: move |_| start_scan.call(()),
+                            if wifi_is_scanning {
+                                "Scanning…"
+                            } else if scanned_view {
+                                "Scan again"
+                            } else {
+                                "Scan"
+                            }
                         }
                     }
                     p { class: "muted", role: "status",
@@ -616,6 +755,7 @@ fn WifiPanel(
                                             ));
                                             wifi_error.set(None);
                                             password_too_short.set(false);
+                                            focus_mounted(password_element.cloned());
                                         },
                                         span {
                                             strong { "{network.ssid}" }
@@ -625,6 +765,12 @@ fn WifiPanel(
                                                     span {
                                                         class: "current-tag",
                                                         " · Connected"
+                                                    }
+                                                }
+                                                if selected {
+                                                    span {
+                                                        class: "selected-tag",
+                                                        " · Selected"
                                                     }
                                                 }
                                             }
@@ -643,21 +789,39 @@ fn WifiPanel(
                     p { class: "muted", "{wifi_form_copy}" }
                     div { class: "form-stack",
                         if needs_wifi_password {
-                            label {
-                                span { "Wi-Fi password" }
-                                input {
-                                    r#type: "password",
-                                    autocomplete: "new-password",
-                                    minlength: 8,
-                                    value: "{wifi_password_view}",
-                                    aria_invalid: wifi_password_invalid,
-                                    disabled: wifi_is_busy,
-                                    oninput: move |event| wifi_password.set(event.value()),
+                            div { class: "field",
+                                label { r#for: "wifi-password", "Wi-Fi password" }
+                                div { class: "input-action",
+                                    input {
+                                        id: "wifi-password",
+                                        r#type: if show_password_view { "text" } else { "password" },
+                                        autocomplete: "new-password",
+                                        minlength: 8,
+                                        value: "{wifi_password_view}",
+                                        aria_invalid: wifi_password_invalid,
+                                        aria_describedby: if wifi_password_invalid { "wifi-error" },
+                                        disabled: wifi_is_busy,
+                                        onmounted: move |event| {
+                                            let element = event.data();
+                                            password_element.set(Some(element.clone()));
+                                            focus_mounted(Some(element));
+                                        },
+                                        oninput: move |event| wifi_password.set(event.value()),
+                                    }
+                                    button {
+                                        class: "secondary",
+                                        r#type: "button",
+                                        aria_label: if show_password_view { "Hide password" } else { "Show password" },
+                                        disabled: wifi_is_busy,
+                                        onclick: move |_| show_password.toggle(),
+                                        if show_password_view { "Hide" } else { "Show" }
+                                    }
                                 }
                             }
                         }
                         if let Some(message) = wifi_error_view {
                             div {
+                                id: "wifi-error",
                                 class: "message error",
                                 role: "alert",
                                 "{message}"
@@ -685,7 +849,7 @@ fn WifiPanel(
 #[component]
 fn InterfacesPanel(
     client: Signal<Option<SharedClient>>,
-    mut snapshot: Signal<Option<DeviceSnapshot>>,
+    device: DeviceState,
     toast: Toast,
     mut ip_operation: Signal<IpOperation>,
     active: bool,
@@ -703,6 +867,7 @@ fn InterfacesPanel(
     let mut apply_ip_button_element = use_signal(|| None::<Rc<MountedData>>);
     let mut cancel_ip_button_element = use_signal(|| None::<Rc<MountedData>>);
     let mut confirm_ip_button_element = use_signal(|| None::<Rc<MountedData>>);
+    let mut snapshot = device.snapshot;
 
     use_effect(move || {
         if restore_ip_focus() && *ip_operation.read() == IpOperation::Idle {
@@ -719,7 +884,20 @@ fn InterfacesPanel(
     let dns_view = dns();
     let ip_error_view = ip_error();
     let ip_invalid_view = ip_invalid();
-    let confirm_ip_view = matches!(*ip_operation.read(), IpOperation::Confirming(_));
+    let pending = match &*ip_operation.read() {
+        IpOperation::Confirming(change) => Some(change.clone()),
+        _ => None,
+    }
+    .map(|change| {
+        let current = interfaces_view
+            .iter()
+            .find(|snapshot| snapshot.interface.name == change.iface)
+            .map_or_else(
+                || "Unknown".to_string(),
+                |snapshot| config_summary(&snapshot.config),
+            );
+        (change.iface, current, describe_ipv4_change(&change.config))
+    });
     let ip_is_busy = *ip_operation.read() == IpOperation::Applying;
     let selected_interface_snapshot = selected_interface_view
         .as_deref()
@@ -749,16 +927,13 @@ fn InterfacesPanel(
         .unwrap_or_else(|| "Choose an interface to edit its IPv4 configuration.".into());
     let selected_interface_summary = selected_interface_snapshot
         .as_ref()
-        .map(|snapshot| {
-            let address = snapshot
-                .config
-                .addresses
-                .first()
-                .map(ToString::to_string)
-                .unwrap_or_else(|| "No address".into());
-            format!("{} · {address}", ipv4_method_label(&snapshot.config.method))
-        })
-        .unwrap_or_else(|| format!("{} interfaces available", interfaces_view.len()));
+        .map(|snapshot| config_summary(&snapshot.config))
+        .unwrap_or_else(|| {
+            format!(
+                "{} available",
+                count_of(interfaces_view.len(), "interface", "interfaces")
+            )
+        });
 
     let request_ip_change = move |event: FormEvent| {
         event.prevent_default();
@@ -815,7 +990,7 @@ fn InterfacesPanel(
                             replace_interface_config(snapshot, &iface, config);
                         }
                     });
-                    if let Err(err) = refresh_snapshot(client, snapshot).await {
+                    if let Err(err) = device.refresh(client.clone()).await {
                         ip_error.set(Some(stale_state_message(&err)));
                     }
                     toast.show("Network configuration updated".into());
@@ -826,6 +1001,7 @@ fn InterfacesPanel(
             }
             ip_operation.set(IpOperation::Idle);
             restore_ip_focus.set(true);
+            device.follow_lease(client).await;
         });
     };
 
@@ -909,6 +1085,12 @@ fn InterfacesPanel(
                                             strong { "{iface.name}" }
                                             small {
                                                 "{iface_kind} · {iface_state}"
+                                                if selected {
+                                                    span {
+                                                        class: "selected-tag",
+                                                        " · Selected"
+                                                    }
+                                                }
                                             }
                                         }
                                         span { class: "mono", "{address_text}" }
@@ -953,10 +1135,13 @@ fn InterfacesPanel(
                         if !dhcp_mode_view {
                             div { class: "form-stack",
                                 label {
-                                    span { "Address / CIDR" }
+                                    span { "IP address and prefix length" }
                                     input {
                                         class: "mono",
                                         inputmode: "decimal",
+                                        placeholder: "192.168.1.20/24",
+                                        aria_required: "true",
+                                        aria_describedby: if ip_invalid_view.address { "ip-error" },
                                         value: "{address_view}",
                                         aria_invalid: ip_invalid_view.address,
                                         disabled: ip_is_busy,
@@ -964,10 +1149,12 @@ fn InterfacesPanel(
                                     }
                                 }
                                 label {
-                                    span { "Gateway" }
+                                    span { "Gateway (optional)" }
                                     input {
                                         class: "mono",
                                         inputmode: "decimal",
+                                        placeholder: "192.168.1.1",
+                                        aria_describedby: if ip_invalid_view.gateway { "ip-error" },
                                         value: "{gateway_view}",
                                         aria_invalid: ip_invalid_view.gateway,
                                         disabled: ip_is_busy,
@@ -975,12 +1162,14 @@ fn InterfacesPanel(
                                     }
                                 }
                                 label {
-                                    span { "DNS addresses" }
+                                    span { "DNS servers" }
                                     input {
                                         class: "mono",
                                         inputmode: "decimal",
+                                        placeholder: "1.1.1.1, 8.8.8.8",
+                                        aria_required: "true",
                                         value: "{dns_view}",
-                                        aria_describedby: "dns-hint",
+                                        aria_describedby: if ip_invalid_view.dns { "dns-hint ip-error" } else { "dns-hint" },
                                         aria_invalid: ip_invalid_view.dns,
                                         disabled: ip_is_busy,
                                         oninput: move |event| dns.set(event.value()),
@@ -995,6 +1184,7 @@ fn InterfacesPanel(
                         }
                         if let Some(message) = ip_error_view {
                             div {
+                                id: "ip-error",
                                 class: "message error",
                                 role: "alert",
                                 "{message}"
@@ -1020,7 +1210,7 @@ fn InterfacesPanel(
             }
         }
 
-        if confirm_ip_view {
+        if let Some((pending_iface, pending_current, pending_next)) = pending {
             div { class: "dialog-overlay",
                 dialog {
                     id: "ip-confirm-dialog",
@@ -1034,11 +1224,16 @@ fn InterfacesPanel(
                         }
                     },
                     div { class: "dialog-body",
-                        p { class: "eyebrow", "Confirm change" }
-                        h2 { id: "ip-confirm-title", "Apply network changes?" }
+                        h2 { id: "ip-confirm-title", "Change IPv4 on {pending_iface}?" }
+                        dl { class: "change-summary",
+                            dt { "Now" }
+                            dd { class: "mono", "{pending_current}" }
+                            dt { "After" }
+                            dd { class: "mono", "{pending_next}" }
+                        }
                         p {
                             class: "muted",
-                            "The device may briefly disconnect while its IPv4 configuration changes."
+                            "The device may drop off this network for a moment. Your Bluetooth connection to it stays up, so you can change the settings back from here."
                         }
                         div { class: "dialog-actions",
                             button {
@@ -1062,7 +1257,7 @@ fn InterfacesPanel(
                                 "Cancel"
                             }
                             button {
-                                class: "primary",
+                                class: "primary caution",
                                 r#type: "button",
                                 onmounted: move |event| {
                                     confirm_ip_button_element.set(Some(event.data()))
@@ -1074,12 +1269,41 @@ fn InterfacesPanel(
                                     }
                                 },
                                 onclick: apply_ip,
-                                "Apply changes"
+                                "Apply to {pending_iface}"
                             }
                         }
                     }
                 }
             }
+        }
+    }
+}
+
+/// "DHCP · 192.168.1.37/24", for an interface's current configuration.
+fn config_summary(config: &IpConfig) -> String {
+    let address = config
+        .addresses
+        .first()
+        .map_or_else(|| "No address".to_string(), ToString::to_string);
+    format!("{} · {address}", ipv4_method_label(&config.method))
+}
+
+/// What the confirmation dialog shows for the configuration about to apply.
+fn describe_ipv4_change(change: &Ipv4Change) -> String {
+    match change {
+        Ipv4Change::Dhcp => "DHCP · address assigned by the network".into(),
+        Ipv4Change::Static(config) => {
+            let gateway = config.gateway.map_or_else(
+                || "no gateway".to_string(),
+                |gateway| format!("gateway {gateway}"),
+            );
+            let dns = config
+                .dns
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("Static · {} · {gateway} · DNS {dns}", config.address)
         }
     }
 }
@@ -1198,13 +1422,43 @@ mod tests {
     }
 
     #[test]
+    fn idle_wifi_status_tells_an_empty_scan_from_no_scan() {
+        let idle = |count, scanned| wifi_status_message(WifiOperation::Idle, None, count, scanned);
+
+        assert_eq!(idle(0, false), "Scan to find nearby networks.");
+        assert!(idle(0, true).starts_with("No networks found."));
+        assert_eq!(idle(1, true), "1 network found");
+        assert_eq!(idle(3, true), "3 networks found");
+    }
+
+    #[test]
+    fn confirmation_names_every_value_of_a_static_change() {
+        use netprov_protocol::StaticIpv4;
+
+        let change = Ipv4Change::Static(StaticIpv4 {
+            address: "192.168.1.20/24".parse().unwrap(),
+            gateway: Some("192.168.1.1".parse().unwrap()),
+            dns: vec!["1.1.1.1".parse().unwrap(), "8.8.8.8".parse().unwrap()],
+        });
+
+        assert_eq!(
+            describe_ipv4_change(&change),
+            "Static · 192.168.1.20/24 · gateway 192.168.1.1 · DNS 1.1.1.1, 8.8.8.8"
+        );
+        assert_eq!(
+            describe_ipv4_change(&Ipv4Change::Dhcp),
+            "DHCP · address assigned by the network"
+        );
+    }
+
+    #[test]
     fn wifi_operation_status_names_the_active_operation() {
         assert_eq!(
-            wifi_status_message(WifiOperation::Scanning, None, 0),
+            wifi_status_message(WifiOperation::Scanning, None, 0, false),
             "Scanning for Wi-Fi networks…"
         );
         assert_eq!(
-            wifi_status_message(WifiOperation::Connecting, Some("Workshop"), 3),
+            wifi_status_message(WifiOperation::Connecting, Some("Workshop"), 3, true),
             "Connecting to Workshop…"
         );
     }

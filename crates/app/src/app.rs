@@ -1,14 +1,16 @@
 use crate::{
     MAIN_CSS,
-    dashboard::Dashboard,
+    dashboard::{Dashboard, count_of, focus_mounted},
     operations::{
-        DeviceSnapshot, DeviceSummary, SharedClient, connect_device, disconnect_device,
-        scan_ble_devices,
+        ConnectFailure, DeviceSnapshot, DeviceSummary, SharedClient, connect_device,
+        disconnect_device, scan_ble_devices,
     },
     settings,
 };
 use dioxus::prelude::*;
 use netprov_sdk::PEER_ID_HINT;
+use std::cell::Cell;
+use std::rc::Rc;
 const MIN_WINDOW_HEIGHT: f64 = 600.0;
 const SCREEN_MARGIN: f64 = 80.0;
 
@@ -17,6 +19,29 @@ fn target_window_height(content_height: f64, screen_height: f64) -> f64 {
         MIN_WINDOW_HEIGHT,
         (screen_height - SCREEN_MARGIN).max(MIN_WINDOW_HEIGHT),
     )
+}
+
+/// Tells a resize the user made from one this app asked for, so the window
+/// stops following its content once the user has chosen a height.
+#[derive(Default)]
+struct AutoResize {
+    requested: Cell<bool>,
+    last_height: Cell<Option<f64>>,
+    manual: Cell<bool>,
+}
+
+impl AutoResize {
+    fn on_resized(&self, height: f64) {
+        let ours = self.requested.replace(false);
+        let changed = self
+            .last_height
+            .get()
+            .is_some_and(|last| (height - last).abs() >= 2.0);
+        if !ours && changed {
+            self.manual.set(true);
+        }
+        self.last_height.set(Some(height));
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -129,6 +154,7 @@ fn begin_scan(
     mut scan_state: Signal<ScanState>,
     mut devices: Signal<Vec<DeviceSummary>>,
     mut selected_device: Signal<Option<DeviceSummary>>,
+    peer: Signal<String>,
 ) {
     if !discovery_operation_allowed(&lifecycle(), &scan_state()) {
         return;
@@ -139,6 +165,10 @@ fn begin_scan(
     spawn(async move {
         match scan_ble_devices().await {
             Ok(found) => {
+                // Reselect the device the peer field already names, so the
+                // Connect target is visible in the list.
+                let wanted = peer.peek().trim().to_string();
+                selected_device.set(found.iter().find(|device| device.id == wanted).cloned());
                 devices.set(found);
                 scan_state.set(ScanState::Complete);
             }
@@ -185,6 +215,7 @@ pub(crate) fn App() -> Element {
     let stored = use_hook(settings::load);
     let mut peer = use_signal(|| stored.peer.clone());
     let mut key_path = use_signal(|| stored.key_path.clone());
+    let mut last_used = use_signal(|| stored.peer.clone());
     let scan_state = use_signal(|| ScanState::Idle);
     let devices = use_signal(Vec::<DeviceSummary>::new);
     let mut client = use_signal(|| None::<SharedClient>);
@@ -192,11 +223,22 @@ pub(crate) fn App() -> Element {
     let mut selected_device = use_signal(|| None::<DeviceSummary>);
     let mut lifecycle = use_signal(ConnectionLifecycle::default);
     let mut close_requested = use_signal(|| false);
+    let mut key_input_element = use_signal(|| None::<Rc<MountedData>>);
+    let mut focus_key_field = use_signal(|| false);
+    // One stat per edit, and again after each connection attempt (the phase
+    // read), so a key copied into place between attempts is noticed.
+    let key_file_found = use_memo(move || {
+        let _ = lifecycle.read().phase;
+        std::path::Path::new(&key_path()).is_file()
+    });
     let window = dioxus::desktop::use_window();
+    let auto_resize = use_hook(|| Rc::new(AutoResize::default()));
 
     let resize_window = window.clone();
+    let resize_state = auto_resize.clone();
     use_future(move || {
         let resize_window = resize_window.clone();
+        let resize_state = resize_state.clone();
         async move {
             let mut measurements = document::eval(
                 r#"
@@ -214,6 +256,10 @@ pub(crate) fn App() -> Element {
             );
 
             while let Ok(content_height) = measurements.recv::<f64>().await {
+                // Once the user has resized by hand, their size wins.
+                if resize_state.manual.get() {
+                    break;
+                }
                 if resize_window.is_maximized() || resize_window.fullscreen().is_some() {
                     continue;
                 }
@@ -225,6 +271,7 @@ pub(crate) fn App() -> Element {
                     .unwrap_or(current.height + SCREEN_MARGIN);
                 let height = target_window_height(content_height, screen_height);
                 if (current.height - height).abs() >= 1.0 {
+                    resize_state.requested.set(true);
                     resize_window.set_inner_size(dioxus::desktop::tao::dpi::LogicalSize::new(
                         current.width,
                         height,
@@ -236,6 +283,18 @@ pub(crate) fn App() -> Element {
 
     let close_window = window.clone();
     let _close_handler = dioxus::desktop::use_wry_event_handler(move |event, _| {
+        if let dioxus::desktop::tao::event::Event::WindowEvent {
+            event: dioxus::desktop::WindowEvent::Resized(size),
+            ..
+        } = event
+        {
+            // Maximising and restoring is not a chosen height.
+            if !close_window.is_maximized() && close_window.fullscreen().is_none() {
+                let scale = close_window.scale_factor();
+                auto_resize.on_resized(size.to_logical::<f64>(scale).height);
+            }
+            return;
+        }
         if !matches!(
             event,
             dioxus::desktop::tao::event::Event::WindowEvent {
@@ -277,23 +336,61 @@ pub(crate) fn App() -> Element {
         }
     });
 
+    // After a key failure the field is disabled until the phase is back to
+    // discovery, so the focus has to wait for that render.
+    use_effect(move || {
+        if focus_key_field() && lifecycle.read().phase == ConnectionPhase::Discovery {
+            focus_key_field.set(false);
+            focus_mounted(key_input_element.cloned());
+        }
+    });
+
     let current_peer = peer();
     let current_key_path = key_path();
+    let key_found = key_file_found();
     let devices_view = devices();
     let scan_state_view = scan_state();
     let client_view = client();
     let snapshot_view = snapshot();
     let selected_device_view = selected_device();
-    let selected_peer = selected_device_view
+    let last_used_view = last_used();
+    let trimmed_peer = current_peer.trim();
+    let selected_peer = (!trimmed_peer.is_empty()).then(|| trimmed_peer.to_string());
+    let connect_target = match selected_device_view
         .as_ref()
-        .map(|device| device.id.clone());
+        .filter(|device| device.id == trimmed_peer)
+    {
+        Some(device) => device.label.clone(),
+        None if !trimmed_peer.is_empty() && trimmed_peer == last_used_view.trim() => {
+            "last used device".to_string()
+        }
+        None => "device".to_string(),
+    };
+    let last_used_prop =
+        (!last_used_view.trim().is_empty()).then(|| last_used_view.trim().to_string());
     let lifecycle_view = lifecycle();
     let connection_error_view = lifecycle_view.error.clone();
     let is_connecting = lifecycle_view.phase == ConnectionPhase::Connecting;
     let is_disconnecting = lifecycle_view.phase == ConnectionPhase::Disconnecting;
     let discovery_enabled = lifecycle_view.discovery_enabled();
     let is_scanning = matches!(scan_state_view, ScanState::Scanning);
-    let can_connect = discovery_enabled && !is_scanning && !current_peer.trim().is_empty();
+    let can_connect = discovery_enabled && !is_scanning && !trimmed_peer.is_empty();
+    let scan_line_class = match &scan_state_view {
+        ScanState::Scanning => "scan-line scanning",
+        ScanState::Failed(_) => "scan-line failed",
+        ScanState::Complete if !devices_view.is_empty() => "scan-line found",
+        _ => "scan-line",
+    };
+    let empty_message = match &scan_state_view {
+        ScanState::Idle => "Scan to find nearby Netprov devices.",
+        ScanState::Scanning => "Looking for nearby devices…",
+        ScanState::Complete => {
+            "Check that Bluetooth is on and that the device is powered and within range, then scan again."
+        }
+        ScanState::Failed(_) => {
+            "Check that Bluetooth is on and that this app is allowed to use it, then scan again."
+        }
+    };
     let connected_device_name = lifecycle_view
         .target
         .as_ref()
@@ -305,14 +402,16 @@ pub(crate) fn App() -> Element {
         .map(|target| target.detail.clone())
         .unwrap_or_default();
 
-    let scan = move |_| begin_scan(lifecycle, scan_state, devices, selected_device);
+    let scan = move |_| begin_scan(lifecycle, scan_state, devices, selected_device, peer);
 
     // Scan once on mount: the first thing a user wants is the device list, and
     // "Scan again" only reads as "again" if a scan already happened.
-    use_future(move || async move { begin_scan(lifecycle, scan_state, devices, selected_device) });
+    use_future(
+        move || async move { begin_scan(lifecycle, scan_state, devices, selected_device, peer) },
+    );
 
     let connect_window = window.clone();
-    let connect = move |_| {
+    let connect = use_callback(move |()| {
         let peer_value = peer();
         let key_path_value = key_path();
         if !discovery_operation_allowed(&lifecycle(), &scan_state()) || peer_value.trim().is_empty()
@@ -333,6 +432,7 @@ pub(crate) fn App() -> Element {
             match connect_device(peer_value, key_path_value).await {
                 Ok((next_client, next_snapshot)) => {
                     settings::save(&reusable.0, &reusable.1);
+                    last_used.set(reusable.0.trim().to_string());
                     snapshot.set(Some(next_snapshot));
                     client.set(Some(next_client));
                     lifecycle.with_mut(ConnectionLifecycle::connect_succeeded);
@@ -347,15 +447,18 @@ pub(crate) fn App() -> Element {
                     }
                 }
                 Err(err) => {
-                    lifecycle.with_mut(|lifecycle| lifecycle.connect_failed(err));
+                    let key_failure = matches!(err, ConnectFailure::KeyFile(_));
+                    lifecycle.with_mut(|lifecycle| lifecycle.connect_failed(err.into_message()));
                     if close_requested() {
                         close_requested.set(false);
                         allow_window_close(&connect_window);
+                    } else if key_failure {
+                        focus_key_field.set(true);
                     }
                 }
             }
         });
-    };
+    });
 
     let disconnect_window = window;
     let disconnect = move |_| {
@@ -382,6 +485,12 @@ pub(crate) fn App() -> Element {
                     id: "discovery-view",
                     class: "discovery-card",
                     aria_labelledby: "discovery-title",
+                    // A form, so Enter in either field connects.
+                    form {
+                        onsubmit: move |event: FormEvent| {
+                            event.prevent_default();
+                            connect.call(());
+                        },
                     div { class: "section-heading",
                         div {
                             p { class: "eyebrow", "Device setup" }
@@ -402,7 +511,7 @@ pub(crate) fn App() -> Element {
                     }
 
                     div {
-                        class: if is_scanning { "scan-line scanning" } else { "scan-line" },
+                        class: scan_line_class,
                         span { class: "scan-dot", aria_hidden: "true" }
                         ScanStatus { state: scan_state_view, count: devices_view.len() }
                     }
@@ -410,21 +519,33 @@ pub(crate) fn App() -> Element {
                     DeviceList {
                         devices: devices_view,
                         selected_peer,
+                        last_used: last_used_prop,
+                        empty_message,
                         disabled: !discovery_enabled,
                         onselect: move |device: DeviceSummary| {
                             peer.set(device.id.clone());
                             selected_device.set(Some(device));
                         },
+                        onselect_last: move |id: String| {
+                            peer.set(id);
+                            selected_device.set(None);
+                        },
+                        onconnect: move |device: DeviceSummary| {
+                            peer.set(device.id.clone());
+                            selected_device.set(Some(device));
+                            connect.call(());
+                        },
                     }
 
                     details {
-                        summary { "Advanced connection" }
+                        summary { "Enter a device ID manually" }
                         div { class: "advanced-grid",
                             label {
-                                span { "Peer identifier" }
+                                span { "Device ID" }
                                 input {
                                     class: "mono",
                                     autocomplete: "off",
+                                    spellcheck: "false",
                                     value: "{current_peer}",
                                     placeholder: "{PEER_ID_HINT}",
                                     disabled: !discovery_enabled,
@@ -434,14 +555,31 @@ pub(crate) fn App() -> Element {
                                     },
                                 }
                             }
-                            label {
-                                span { "PSK path" }
-                                input {
-                                    class: "mono",
-                                    value: "{current_key_path}",
-                                    disabled: !discovery_enabled,
-                                    oninput: move |event| key_path.set(event.value()),
-                                }
+                        }
+                    }
+
+                    // Needed for every connection, so never behind a disclosure.
+                    div { class: "field key-field",
+                        label { r#for: "key-file", "Device key file" }
+                        input {
+                            id: "key-file",
+                            class: "mono",
+                            autocomplete: "off",
+                            spellcheck: "false",
+                            value: "{current_key_path}",
+                            aria_describedby: "key-file-state",
+                            aria_invalid: !key_found,
+                            disabled: !discovery_enabled,
+                            onmounted: move |event| key_input_element.set(Some(event.data())),
+                            oninput: move |event| key_path.set(event.value()),
+                        }
+                        p {
+                            id: "key-file-state",
+                            class: if key_found { "field-hint" } else { "field-hint missing" },
+                            if key_found {
+                                "Key file found."
+                            } else {
+                                "No file at this path. Copy the key from the device, where it is installed at /etc/netprov/key, and enter where you saved it."
                             }
                         }
                     }
@@ -452,15 +590,15 @@ pub(crate) fn App() -> Element {
                     div { class: "connect-row",
                         button {
                             class: "primary",
-                            r#type: "button",
+                            r#type: "submit",
                             disabled: !can_connect,
-                            onclick: connect,
                             if is_connecting {
                                 "Connecting securely…"
                             } else {
-                                "Connect to device"
+                                "Connect to {connect_target}"
                             }
                         }
+                    }
                     }
                 }
             } else if snapshot_view.is_some() {
@@ -482,7 +620,7 @@ fn scan_status_message(state: &ScanState, count: usize) -> String {
     match state {
         ScanState::Idle => "Ready to scan for nearby Netprov devices.".into(),
         ScanState::Scanning => "Scanning for nearby Netprov devices…".into(),
-        ScanState::Complete => format!("{count} device(s) found"),
+        ScanState::Complete => format!("{} found", count_of(count, "device", "devices")),
         ScanState::Failed(message) => format!("Scan failed: {message}"),
     }
 }
@@ -501,18 +639,54 @@ fn ScanStatus(state: ScanState, count: usize) -> Element {
 fn DeviceList(
     devices: Vec<DeviceSummary>,
     selected_peer: Option<String>,
+    last_used: Option<String>,
+    empty_message: &'static str,
     disabled: bool,
     onselect: EventHandler<DeviceSummary>,
+    onselect_last: EventHandler<String>,
+    onconnect: EventHandler<DeviceSummary>,
 ) -> Element {
+    // The remembered device when this scan did not see it: still a visible,
+    // selectable Connect target rather than a value in a closed field.
+    let unseen_last_used = last_used
+        .clone()
+        .filter(|id| !devices.iter().any(|device| &device.id == id));
     rsx! {
         div { class: "device-list", role: "group", aria_label: "Nearby devices",
+            if let Some(id) = unseen_last_used {
+                {
+                    let selected = selected_peer.as_deref() == Some(id.as_str());
+                    let chosen = id.clone();
+                    rsx! {
+                        button {
+                            class: if selected { "device-row selected" } else { "device-row" },
+                            r#type: "button",
+                            aria_pressed: selected,
+                            disabled,
+                            onclick: move |_| onselect_last.call(chosen.clone()),
+                            span {
+                                strong { "Last used device" }
+                                small {
+                                    class: "mono",
+                                    "{id}"
+                                    if selected {
+                                        span { class: "selected-tag", " · Selected" }
+                                    }
+                                }
+                            }
+                            span { class: "muted", "Not seen in this scan" }
+                        }
+                    }
+                }
+            }
             if devices.is_empty() {
-                p { class: "muted", "Scan to discover nearby Netprov devices." }
+                p { class: "muted", "{empty_message}" }
             }
             for device in devices {
                 Fragment { key: "{device.id}",
                 {
-                    let selected = selected_peer.as_deref() == Some(&device.id);
+                    let selected = selected_peer.as_deref() == Some(device.id.as_str());
+                    let was_last_used = last_used.as_deref() == Some(device.id.as_str());
                     let row_class = if selected {
                         "device-row selected"
                     } else {
@@ -521,8 +695,9 @@ fn DeviceList(
                     let signal = device
                         .rssi
                         .map(|rssi| format!("{rssi} dBm"))
-                        .unwrap_or_else(|| "RSSI -".to_string());
+                        .unwrap_or_else(|| "Signal unknown".to_string());
                     let selected_device = device.clone();
+                    let connect_device = device.clone();
                     rsx! {
                         button {
                             class: row_class,
@@ -530,9 +705,18 @@ fn DeviceList(
                             aria_pressed: selected,
                             disabled,
                             onclick: move |_| onselect.call(selected_device.clone()),
+                            ondoubleclick: move |_| onconnect.call(connect_device.clone()),
                             span {
                                 strong { "{device.label}" }
-                                small { "{device.detail}" }
+                                small {
+                                    "{device.detail}"
+                                    if was_last_used {
+                                        span { class: "current-tag", " · Last used" }
+                                    }
+                                    if selected {
+                                        span { class: "selected-tag", " · Selected" }
+                                    }
+                                }
                             }
                             span { class: "mono", "{signal}" }
                         }
@@ -556,6 +740,22 @@ mod tests {
     }
 
     #[test]
+    fn only_a_resize_this_app_did_not_ask_for_counts_as_manual() {
+        let state = AutoResize::default();
+
+        state.on_resized(600.0);
+        state.requested.set(true);
+        state.on_resized(720.0);
+        assert!(!state.manual.get());
+
+        state.on_resized(721.0);
+        assert!(!state.manual.get());
+
+        state.on_resized(900.0);
+        assert!(state.manual.get());
+    }
+
+    #[test]
     fn scan_status_message_covers_every_state() {
         assert_eq!(
             scan_status_message(&ScanState::Idle, 0),
@@ -563,7 +763,7 @@ mod tests {
         );
         assert_eq!(
             scan_status_message(&ScanState::Complete, 2),
-            "2 device(s) found"
+            "2 devices found"
         );
         assert_eq!(
             scan_status_message(&ScanState::Failed("adapter off".into()), 0),

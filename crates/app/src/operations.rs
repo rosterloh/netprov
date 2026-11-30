@@ -1,6 +1,6 @@
 use netprov_protocol::{
-    Interface, IpConfig, Ipv4Method, PSK_LEN, Security, StaticIpv4, WifiCredential, WifiNetwork,
-    WifiStatus,
+    IfaceState, IfaceType, Interface, IpConfig, Ipv4Method, PSK_LEN, Security, StaticIpv4,
+    WifiCredential, WifiNetwork, WifiStatus,
 };
 use netprov_sdk::{BleClient, BleDevice, Netprov, parse_peer_id};
 use std::net::Ipv4Addr;
@@ -17,6 +17,38 @@ pub(crate) enum MutationFailure {
     Validation(String),
     Request(String),
     Confirmation(String),
+}
+
+/// Why a connection attempt failed, so the UI can send the user to the key
+/// field when the key is the problem.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ConnectFailure {
+    KeyFile(String),
+    Other(String),
+}
+
+impl ConnectFailure {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::KeyFile(message) | Self::Other(message) => message,
+        }
+    }
+}
+
+impl From<String> for ConnectFailure {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+fn key_file_failure(path: &str, err: &std::io::Error) -> ConnectFailure {
+    ConnectFailure::KeyFile(if err.kind() == std::io::ErrorKind::NotFound {
+        format!(
+            "No key file at {path}. Copy the key from the device, where it is installed at /etc/netprov/key, and enter where you saved it."
+        )
+    } else {
+        format!("The key file at {path} could not be read: {err}")
+    })
 }
 
 /// The IPv4 form's text fields, named so they cannot be passed out of order.
@@ -358,6 +390,17 @@ pub(crate) async fn apply_ip_config(
     .map_err(MutationFailure::Confirmation)
 }
 
+/// True while an interface that is up and on DHCP still has no address: the
+/// lease can land after the change that asked for it has converged.
+pub(crate) fn awaiting_lease(snapshot: &DeviceSnapshot) -> bool {
+    snapshot.interfaces.iter().any(|snapshot| {
+        snapshot.interface.iface_type != IfaceType::Loopback
+            && snapshot.interface.state == IfaceState::Up
+            && snapshot.config.method == Ipv4Method::Auto
+            && snapshot.config.addresses.is_empty()
+    })
+}
+
 pub(crate) fn replace_interface_config(
     snapshot: &mut DeviceSnapshot,
     iface: &str,
@@ -375,15 +418,20 @@ pub(crate) fn replace_interface_config(
 pub(crate) async fn connect_device(
     peer: String,
     key_path: String,
-) -> Result<(SharedClient, DeviceSnapshot), String> {
+) -> Result<(SharedClient, DeviceSnapshot), ConnectFailure> {
     if peer.trim().is_empty() {
-        return Err("Peer identifier is required".into());
+        return Err(ConnectFailure::Other(
+            "Choose a device or enter a device ID.".into(),
+        ));
     }
     let key = tokio::fs::read(&key_path)
         .await
-        .map_err(|err| format!("read {key_path}: {err}"))?;
+        .map_err(|err| key_file_failure(&key_path, &err))?;
     if key.len() != PSK_LEN {
-        return Err(format!("key length is {}, expected {PSK_LEN}", key.len()));
+        return Err(ConnectFailure::KeyFile(format!(
+            "The key file at {key_path} is {} bytes; a netprov key is exactly {PSK_LEN} bytes.",
+            key.len()
+        )));
     }
     let mut psk = [0; PSK_LEN];
     psk.copy_from_slice(&key);
@@ -395,7 +443,7 @@ pub(crate) async fn connect_device(
     if let Err(err) = client.authenticate(psk).await {
         let error = err.to_string();
         let _ = client.inner().disconnect().await;
-        return Err(error);
+        return Err(error.into());
     }
     // Best-effort: an older daemon has no Current Time Service, and a clock
     // sync must never block provisioning — this is the whole point of #32,
@@ -408,7 +456,7 @@ pub(crate) async fn connect_device(
         Ok(snapshot) => snapshot,
         Err(err) => {
             let _ = client.inner().disconnect().await;
-            return Err(err);
+            return Err(err.into());
         }
     };
     Ok((Arc::new(Mutex::new(client)), snapshot))
@@ -476,7 +524,69 @@ mod tests {
     async fn rejects_empty_peer_before_connecting() {
         let result = connect_device("  ".into(), "/key/is/not/read".into()).await;
 
-        assert!(matches!(result, Err(ref error) if error == "Peer identifier is required"));
+        assert!(matches!(
+            result,
+            Err(ConnectFailure::Other(ref error)) if error == "Choose a device or enter a device ID."
+        ));
+    }
+
+    #[tokio::test]
+    async fn missing_key_file_is_reported_as_a_key_failure() {
+        let result = connect_device("peer".into(), "/nonexistent/netprov/key".into()).await;
+
+        assert!(matches!(
+            result,
+            Err(ConnectFailure::KeyFile(ref error))
+                if error.starts_with("No key file at /nonexistent/netprov/key.")
+        ));
+    }
+
+    #[test]
+    fn only_an_up_dhcp_interface_without_an_address_awaits_a_lease() {
+        let interface =
+            |state: IfaceState, method: Ipv4Method, addresses: Vec<&str>| InterfaceSnapshot {
+                interface: Interface {
+                    name: "wlan0".into(),
+                    iface_type: IfaceType::Wifi,
+                    mac: None,
+                    state,
+                },
+                config: IpConfig {
+                    method,
+                    addresses: addresses.into_iter().map(|a| a.parse().unwrap()).collect(),
+                    gateway: None,
+                    dns: vec![],
+                },
+            };
+        let snapshot = |interface: InterfaceSnapshot| DeviceSnapshot {
+            interfaces: vec![interface],
+            wifi_status: WifiStatus {
+                ssid: None,
+                signal: None,
+                security: None,
+            },
+        };
+
+        assert!(awaiting_lease(&snapshot(interface(
+            IfaceState::Up,
+            Ipv4Method::Auto,
+            vec![]
+        ))));
+        assert!(!awaiting_lease(&snapshot(interface(
+            IfaceState::Up,
+            Ipv4Method::Auto,
+            vec!["10.0.0.5/24"]
+        ))));
+        assert!(!awaiting_lease(&snapshot(interface(
+            IfaceState::Down,
+            Ipv4Method::Auto,
+            vec![]
+        ))));
+        assert!(!awaiting_lease(&snapshot(interface(
+            IfaceState::Up,
+            Ipv4Method::Manual,
+            vec![]
+        ))));
     }
 
     #[test]

@@ -41,12 +41,30 @@ and protocol-regression path.
 The app scans for nearby devices as soon as it opens, so the device list is
 populated without any action; "Scan again" repeats the scan.
 
+## Connected device
+
+The Wi-Fi tab scans the first time it is opened. **Refresh** in the device
+header re-reads the interfaces and Wi-Fi status, and the time of the last read
+is shown beside it; after a change the app also keeps re-reading for a few
+seconds while an interface is still waiting for a DHCP lease.
+
+Applying an IPv4 change asks for confirmation and shows the interface, its
+current configuration and the new one. The Bluetooth session does not depend on
+the address being changed, so a wrong value can be corrected from the same
+window.
+
 ## Connection settings
 
-The peer identifier and PSK path live under "Advanced connection". Both are
-remembered after a **successful** connection and restored on the next launch —
-a failed connection is never persisted, so a typo does not become the new
-default.
+The discovery view always shows the **Device key file** field, with a line
+underneath saying whether a file exists at that path. A device ID can be typed
+by hand under "Enter a device ID manually"; normally you pick a row from the
+scan instead.
+
+Both values are remembered after a **successful** connection and restored on
+the next launch — a failed connection is never persisted, so a typo does not
+become the new default. The remembered device is marked "Last used" in the
+list, or shown as a "Last used device" row when the scan did not see it, so the
+Connect button always names a target you can see.
 
 The PSK path may also be given on the command line, which takes precedence over
 the stored value:

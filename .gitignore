@@ -3,6 +3,7 @@ Cargo.lock.bak
 
 .superpowers/
 .worktrees/
+.impeccable/
 
 # mdBook output and local Superpowers artifacts
 /docs/book/

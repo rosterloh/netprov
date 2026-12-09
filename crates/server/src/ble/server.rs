@@ -70,7 +70,9 @@ fn get_or_create_peer<F: NetworkFacade + 'static>(
 ) -> Option<Arc<PeerSession<F>>> {
     let peer_id = format!("{addr:?}");
     let mut guard = current.lock().unwrap();
-    if let Some((existing_id, session)) = guard.as_ref() {
+    // A closed session (dropped for overflowing the notify queue, #79) is
+    // replaced like an absent one: the peer must authenticate again.
+    if let Some((existing_id, session)) = guard.as_ref().filter(|(_, s)| !s.is_closed()) {
         if *existing_id == peer_id {
             return Some(session.clone());
         }
@@ -159,7 +161,8 @@ fn build_gatt_handlers<F: NetworkFacade + 'static>(
     clock: Arc<dyn ClockFacade>,
 ) -> BuiltHandlers<F> {
     let current: PeerTable<F> = Arc::new(Default::default());
-    let (notify_tx, notify_rx) = mpsc::unbounded_channel::<(String, Vec<u8>)>();
+    let (notify_tx, notify_rx) =
+        mpsc::channel::<(String, Vec<u8>)>(super::conn::NOTIFY_QUEUE_FRAMES);
 
     let cur_nonce = current.clone();
     let cur_auth = current.clone();
@@ -438,6 +441,13 @@ where
                 // leaks onto a different peer's stream (issue #13).
                 if !matches!(&active, Some((id, _, _)) if *id == frame_peer) {
                     debug!(peer = %frame_peer, "dropping notify frame for inactive peer");
+                    continue;
+                }
+                // The session overflowed the notify queue (#79): drop its
+                // writer so the peer sees a silent disconnect, like #13.
+                if active.as_ref().is_some_and(|(_, s, _)| s.is_closed()) {
+                    let (gone_id, gone_session, _) = active.take().expect("active matched above");
+                    end_peer_session(&current, &gone_id, &gone_session);
                     continue;
                 }
                 let write_result = {
@@ -762,6 +772,29 @@ mod tests {
             current.lock().unwrap().is_none(),
             "ending the peer held in `current` must clear it"
         );
+    }
+
+    /// A session closed for overflowing the notify queue (#79) is replaced on
+    /// the next handshake, so the peer must authenticate again.
+    #[tokio::test]
+    async fn closed_session_is_replaced_by_a_fresh_one() {
+        let psk = [0x42u8; 32];
+        let facade = Arc::new(MockFacade::new());
+        let rate_limiter = Arc::new(RateLimiter::with_defaults());
+        let clock = Arc::new(MockClock::new());
+        let (current, notify_tx, _notify_rx, _handlers) =
+            build_gatt_handlers(psk, "m".into(), facade.clone(), rate_limiter.clone(), clock);
+
+        let addr = Address::new([1, 2, 3, 4, 5, 6]);
+        let first =
+            get_or_create_peer(&current, addr, psk, &facade, &rate_limiter, "m", &notify_tx)
+                .expect("empty slot");
+        first.abort_handles();
+        let second =
+            get_or_create_peer(&current, addr, psk, &facade, &rate_limiter, "m", &notify_tx)
+                .expect("closed slot is free");
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(!second.is_closed());
     }
 
     /// Covers the `on_time_write` closure's address-matching, which the four

@@ -13,6 +13,10 @@ All notable changes to this project are documented in this file. Format follows
   writer's address, so a second central that could pair (Just Works, no PSK)
   could run provisioning operations — Wi-Fi credentials, static IP, DHCP —
   under another peer's authenticated session.
+- `netprovd`'s BLE notify queue is now bounded (enough frames for one
+  maximum-size reply at the 20-byte BLE floor). An authenticated peer that
+  keeps sending requests without draining notifications used to make the
+  daemon buffer replies without limit; it now has its session dropped (#79).
 
 ### Changed
 

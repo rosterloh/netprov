@@ -35,6 +35,10 @@ All notable changes to this project are documented in this file. Format follows
 
 ### Fixed
 
+- BLE notify and request fragments are now sized to `ATT MTU − 3`, capped at
+  512 bytes. `netprovd` and the BlueZ client backend used the raw ATT MTU, so
+  BlueZ silently cut the last bytes off every full-size fragment and
+  multi-fragment replies (such as a dense Wi-Fi scan) arrived corrupted (#77).
 - The BLE client (CLI and desktop app) no longer gets stuck one reply behind
   after a request times out. A late reply to the timed-out request used to be
   read as the answer to the next one and rejected as an id mismatch, which then

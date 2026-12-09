@@ -8,13 +8,14 @@ use crate::facade::NetworkFacade;
 use crate::rate_limit::RateLimiter;
 use crate::session::{AuthOutcome, Session, dispatch};
 use netprov_protocol::{
-    AUTH_PAYLOAD_LEN, BoundedString, InfoPayload, MAX_FRAME_LEN, MAX_MESSAGE_SIZE,
-    PROTOCOL_VERSION, PSK_LEN, ProtocolError, Reassembler, Request, Response, SUPPORTED_OPS_ALL,
-    decode_request, encode_response, fragment, parse_frame,
+    AUTH_PAYLOAD_LEN, BoundedString, FRAME_HEADER_LEN, InfoPayload, MAX_FRAME_LEN,
+    MAX_MESSAGE_SIZE, PROTOCOL_VERSION, PSK_LEN, ProtocolError, Reassembler, Request, Response,
+    SUPPORTED_OPS_ALL, decode_request, encode_response, fragment, parse_frame,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
@@ -24,8 +25,16 @@ use tracing::{debug, warn};
 /// run_ble_server(). The tag lets the writer drop frames from a peer that has
 /// since departed instead of leaking them onto the next peer's stream (see
 /// run_ble_server and issue #13).
-pub type NotifyTx = mpsc::UnboundedSender<(String, Vec<u8>)>;
-pub type NotifyRx = mpsc::UnboundedReceiver<(String, Vec<u8>)>;
+///
+/// Bounded so a peer that keeps requesting but stops draining notifications
+/// cannot make the daemon buffer without limit; filling it drops that peer's
+/// session (#79).
+pub type NotifyTx = mpsc::Sender<(String, Vec<u8>)>;
+pub type NotifyRx = mpsc::Receiver<(String, Vec<u8>)>;
+
+/// Notify queue depth: enough frames for one maximum-size message at the
+/// 20-byte BLE value floor (23-byte ATT MTU minus the 3-byte ATT header).
+pub const NOTIFY_QUEUE_FRAMES: usize = MAX_MESSAGE_SIZE.div_ceil(20 - FRAME_HEADER_LEN);
 
 /// Time-write outcome, mirroring `AuthOutcome`'s separation of *why* a
 /// privileged write was refused (the same reasoning as #18, applied to the
@@ -201,7 +210,7 @@ impl<F: NetworkFacade + 'static> PeerSession<F> {
         value: &[u8],
         clock: &dyn crate::clock::ClockFacade,
     ) -> Result<(), TimeSetError> {
-        if !self.session.lock().unwrap().is_authenticated() {
+        if self.is_closed() || !self.session.lock().unwrap().is_authenticated() {
             warn!("dropping time write from unauthenticated peer");
             return Err(TimeSetError::NotAuthenticated);
         }
@@ -223,6 +232,13 @@ impl<F: NetworkFacade + 'static> PeerSession<F> {
     /// pushing it where it would never be seen again. Called when the peer
     /// session ends (disconnect/resubscribe) so no stray task lingers past
     /// the connection it was serving.
+    /// True once the session was torn down — by disconnect or by overflowing
+    /// the notify queue. A closed session runs nothing more and is replaced
+    /// by a fresh, unauthenticated one on the peer's next handshake.
+    pub fn is_closed(&self) -> bool {
+        self.dispatch_state.lock().unwrap().closed
+    }
+
     pub fn abort_handles(&self) {
         let mut state = self.dispatch_state.lock().unwrap();
         state.closed = true;
@@ -234,6 +250,10 @@ impl<F: NetworkFacade + 'static> PeerSession<F> {
     /// Request write handler — reassembles fragments, dispatches complete
     /// messages, emits fragmented responses back via notify_tx.
     pub fn on_request(self: &Arc<Self>, value: Vec<u8>) {
+        if self.is_closed() {
+            debug!("dropping request frame for a closed session");
+            return;
+        }
         if !self.session.lock().unwrap().is_authenticated() {
             warn!("dropping request frame from unauthenticated peer");
             return;
@@ -339,9 +359,20 @@ impl<F: NetworkFacade + 'static> PeerSession<F> {
         for f in fragment(request_id, &bytes, max_fragment) {
             // Tag each frame with this peer's id so the notify writer only
             // delivers it while this peer is still the active subscriber.
-            if self.notify_tx.send((self.peer_id.clone(), f)).is_err() {
-                debug!("notify channel closed");
-                return;
+            match self.notify_tx.try_send((self.peer_id.clone(), f)) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => {
+                    // Never block: the queue is shared, so a slow peer must
+                    // not wedge the next one. Same treatment as a silent
+                    // disconnect (#13).
+                    warn!(peer = %self.peer_id, "notify queue full; dropping slow peer's session");
+                    self.abort_handles();
+                    return;
+                }
+                Err(TrySendError::Closed(_)) => {
+                    debug!("notify channel closed");
+                    return;
+                }
             }
         }
     }
@@ -358,7 +389,11 @@ mod tests {
     };
 
     fn new_peer() -> (Arc<PeerSession<MockFacade>>, NotifyRx) {
-        let (notify_tx, notify_rx) = mpsc::unbounded_channel();
+        new_peer_with_queue(NOTIFY_QUEUE_FRAMES)
+    }
+
+    fn new_peer_with_queue(frames: usize) -> (Arc<PeerSession<MockFacade>>, NotifyRx) {
+        let (notify_tx, notify_rx) = mpsc::channel(frames);
         let peer = PeerSession::new(
             [0x11u8; PSK_LEN],
             "peer".into(),
@@ -421,6 +456,38 @@ mod tests {
             }
         }
         panic!("server produced no response");
+    }
+
+    /// A peer that lets the notify queue fill is dropped rather than
+    /// buffered without limit, and its session runs nothing more (#79).
+    #[tokio::test]
+    async fn full_notify_queue_drops_the_peer() {
+        let (peer, mut notify_rx) = new_peer_with_queue(2);
+        authenticate(&peer);
+        // A small fragment ceiling makes one reply need more than 2 frames.
+        peer.set_mtu(FRAME_HEADER_LEN + 4);
+        peer.emit_response(Response {
+            request_id: 1,
+            result: Err(ProtocolError::Internal {
+                message: BoundedString::truncated("long enough to need several frames"),
+            }),
+        });
+        assert!(peer.is_closed(), "overflow must close the session");
+
+        while notify_rx.try_recv().is_ok() {}
+        let req = encode_request(&Request {
+            request_id: 2,
+            op: Op::ListInterfaces,
+        })
+        .unwrap();
+        for f in fragment(2, &req, MAX_FRAME_LEN) {
+            peer.on_request(f);
+        }
+        tokio::task::yield_now().await;
+        assert!(
+            notify_rx.try_recv().is_err(),
+            "closed session must not answer"
+        );
     }
 
     /// A well-framed but undecodable request (valid framing, garbage CBOR)

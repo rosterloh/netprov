@@ -111,14 +111,10 @@ impl BleDevice {
     }
 }
 
-/// ATT overhead on a single notify/write value: 1 opcode byte + 2 handle
-/// bytes. A connection's usable value length is `ATT_MTU - ATT_HEADER_LEN`.
-pub(crate) const ATT_HEADER_LEN: usize = 3;
-
 /// Smallest value length any BLE connection must support, from the mandatory
 /// 23-byte ATT MTU. Backends that cannot report a negotiated MTU fall back to
 /// this floor: correct everywhere, just more fragments per message.
-pub const MIN_MAX_FRAGMENT: usize = 23 - ATT_HEADER_LEN;
+pub const MIN_MAX_FRAGMENT: usize = netprov_protocol::MIN_VALUE_LEN;
 
 /// Overrides the per-frame BLE value length used when writing requests.
 ///
@@ -144,9 +140,9 @@ pub(crate) fn max_fragment_override() -> Option<usize> {
 }
 
 /// Resolves the per-frame value length: the env override when set, else the
-/// backend's negotiated value length clamped to a usable range.
-pub(crate) fn resolve_max_fragment(value_len: usize) -> usize {
-    max_fragment_override().unwrap_or_else(|| clamp_max_fragment(value_len))
+/// largest value the backend's negotiated ATT MTU can carry.
+pub(crate) fn resolve_max_fragment(att_mtu: usize) -> usize {
+    max_fragment_override().unwrap_or_else(|| netprov_protocol::notify_value_len(att_mtu))
 }
 
 #[cfg(test)]

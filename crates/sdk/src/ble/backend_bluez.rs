@@ -285,10 +285,9 @@ impl ProvisioningClient for BleClient {
             self.next_id = self.next_id.wrapping_add(1);
             let bytes = encode_request(&Request { request_id: id, op })?;
 
-            // fragment() takes the total BLE value length. Cap it at the
-            // connection's negotiated MTU (from the notify reader acquired in
-            // connect()) so we don't write chunks a small-MTU central can't
-            // accept; MAX_FRAME_LEN remains the upper bound.
+            // fragment() takes the total BLE value length. The notify
+            // reader's mtu() is the ATT MTU, so resolve_max_fragment strips
+            // the ATT header and caps at MAX_FRAME_LEN (#77).
             let max_fragment = resolve_max_fragment(self.notify.mtu());
             for f in fragment(id, &bytes, max_fragment) {
                 self.request.write(&f).await?;

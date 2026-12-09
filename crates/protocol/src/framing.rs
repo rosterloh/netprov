@@ -12,6 +12,22 @@ pub const FRAME_FLAG_FIN: u8 = 0x01;
 pub const MAX_FRAME_LEN: usize = 512;
 pub const MAX_PAYLOAD_PER_FRAME: usize = MAX_FRAME_LEN - FRAME_HEADER_LEN;
 
+/// ATT overhead on a single notify/write value: 1 opcode byte + 2 handle bytes.
+pub const ATT_HEADER_LEN: usize = 3;
+/// Value length every BLE link supports, from the mandatory 23-byte ATT MTU.
+pub const MIN_VALUE_LEN: usize = 23 - ATT_HEADER_LEN;
+
+/// Largest notify/write value a link with this ATT MTU can carry.
+///
+/// BlueZ and bluer report the *ATT MTU*, not the value length: BlueZ sends at
+/// most `MTU - 3` value bytes and reads the notify socket into a 512-byte
+/// buffer, so a frame sized to the raw MTU is silently truncated (#77).
+pub fn notify_value_len(att_mtu: usize) -> usize {
+    att_mtu
+        .saturating_sub(ATT_HEADER_LEN)
+        .clamp(MIN_VALUE_LEN, MAX_FRAME_LEN)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum FramingError {
     #[error("frame too short ({0} bytes, need >= {FRAME_HEADER_LEN})")]
@@ -183,6 +199,14 @@ impl Reassembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notify_value_len_strips_att_header_and_caps_at_512() {
+        assert_eq!(notify_value_len(23), 20);
+        assert_eq!(notify_value_len(247), 244);
+        assert_eq!(notify_value_len(517), 512);
+        assert_eq!(notify_value_len(0), MIN_VALUE_LEN);
+    }
 
     #[test]
     fn single_frame_roundtrip() {

@@ -392,7 +392,8 @@ where
                         // subscribed; plumb it into the PeerSession so
                         // on_request's dispatch fragments responses to what this
                         // connection negotiated instead of the 512-byte ceiling.
-                        peer.set_mtu(notifier.mtu());
+                        // mtu() is the ATT MTU, not the value length (#77).
+                        peer.set_mtu(netprov_protocol::notify_value_len(notifier.mtu()));
                         info!(peer = %peer_id, mtu = notifier.mtu(), "peer subscribed");
                         // Bond now, concurrently: subscribe happens before the
                         // client's first encrypted read, so this is the last

@@ -6,7 +6,7 @@ use netprov_protocol::*;
 use netprov_server::{MockFacade, RateLimiter, ServerConfig, run_server};
 use std::sync::Arc;
 
-fn spawn_pair(psk: Psk) -> Client<tokio::io::DuplexStream> {
+async fn spawn_pair(psk: Psk) -> Client<tokio::io::DuplexStream> {
     let (server_io, client_io) = tokio::io::duplex(16 * 1024);
     let facade = Arc::new(MockFacade::new());
     let rl = Arc::new(RateLimiter::with_defaults());
@@ -19,13 +19,13 @@ fn spawn_pair(psk: Psk) -> Client<tokio::io::DuplexStream> {
         facade,
         rl,
     ));
-    Client::new(client_io)
+    Client::connect(client_io, &psk).await.unwrap()
 }
 
 #[tokio::test]
 async fn authenticate_and_list_interfaces() {
     let psk = [7u8; PSK_LEN];
-    let mut c = spawn_pair(psk);
+    let mut c = spawn_pair(psk).await;
     c.authenticate(psk).await.unwrap();
     let res = c.request(Op::ListInterfaces).await.unwrap();
     let ifs = match res {
@@ -49,9 +49,10 @@ async fn wrong_psk_fails_auth() {
         Arc::new(MockFacade::new()),
         Arc::new(RateLimiter::with_defaults()),
     ));
-    let mut c = Client::new(client_io);
+    // The encryption handshake already needs the PSK, so a wrong key
+    // fails at connect, before the HMAC exchange.
     assert!(matches!(
-        c.authenticate(client_psk).await,
+        Client::connect(client_io, &client_psk).await,
         Err(netprov_client::ClientError::AuthFailed)
     ));
 }
@@ -59,7 +60,7 @@ async fn wrong_psk_fails_auth() {
 #[tokio::test]
 async fn unauth_request_rejected() {
     let psk = [3u8; PSK_LEN];
-    let mut c = spawn_pair(psk);
+    let mut c = spawn_pair(psk).await;
     let err = c.request(Op::ListInterfaces).await.unwrap_err();
     assert!(matches!(
         err,
@@ -70,7 +71,7 @@ async fn unauth_request_rejected() {
 #[tokio::test]
 async fn get_ip_config_eth0() {
     let psk = [3u8; PSK_LEN];
-    let mut c = spawn_pair(psk);
+    let mut c = spawn_pair(psk).await;
     c.authenticate(psk).await.unwrap();
     let res = c
         .request(Op::GetIpConfig {
@@ -89,7 +90,7 @@ async fn get_ip_config_eth0() {
 #[tokio::test]
 async fn set_dhcp_then_read_back() {
     let psk = [3u8; PSK_LEN];
-    let mut c = spawn_pair(psk);
+    let mut c = spawn_pair(psk).await;
     c.authenticate(psk).await.unwrap();
     c.request(Op::SetDhcp {
         iface: "eth0".into(),
@@ -114,7 +115,7 @@ async fn set_dhcp_then_read_back() {
 #[tokio::test]
 async fn set_static_ipv4_then_read_back() {
     let psk = [3u8; PSK_LEN];
-    let mut c = spawn_pair(psk);
+    let mut c = spawn_pair(psk).await;
     c.authenticate(psk).await.unwrap();
     c.request(Op::SetStaticIpv4 {
         iface: "eth0".into(),
@@ -144,7 +145,7 @@ async fn set_static_ipv4_then_read_back() {
 #[tokio::test]
 async fn static_ipv4_validation_rejects_multicast() {
     let psk = [3u8; PSK_LEN];
-    let mut c = spawn_pair(psk);
+    let mut c = spawn_pair(psk).await;
     c.authenticate(psk).await.unwrap();
     let err = c
         .request(Op::SetStaticIpv4 {
@@ -166,7 +167,7 @@ async fn static_ipv4_validation_rejects_multicast() {
 #[tokio::test]
 async fn wifi_scan_returns_networks() {
     let psk = [3u8; PSK_LEN];
-    let mut c = spawn_pair(psk);
+    let mut c = spawn_pair(psk).await;
     c.authenticate(psk).await.unwrap();
     let res = c.request(Op::WifiScan).await.unwrap();
     match res {
@@ -178,7 +179,7 @@ async fn wifi_scan_returns_networks() {
 #[tokio::test]
 async fn connect_wifi_then_status_reflects_ssid() {
     let psk = [3u8; PSK_LEN];
-    let mut c = spawn_pair(psk);
+    let mut c = spawn_pair(psk).await;
     c.authenticate(psk).await.unwrap();
     c.request(Op::ConnectWifi {
         ssid: "HomeWifi".into(),
@@ -204,7 +205,7 @@ async fn lockout_is_reported_with_a_retry_time() {
     // the way they do for a real client retrying.
     let limiter = Arc::new(RateLimiter::with_defaults());
 
-    let connect = |limiter: Arc<RateLimiter>| {
+    let connect = async |limiter: Arc<RateLimiter>, psk: Psk| {
         let (server_io, client_io) = tokio::io::duplex(16 * 1024);
         tokio::spawn(run_server(
             server_io,
@@ -215,13 +216,13 @@ async fn lockout_is_reported_with_a_retry_time() {
             Arc::new(MockFacade::new()),
             limiter,
         ));
-        Client::new(client_io)
+        let mut client = Client::connect(client_io, &psk).await?;
+        client.authenticate(psk).await
     };
 
     // Default threshold is 5 failures.
     for attempt in 0..5 {
-        let err = connect(limiter.clone())
-            .authenticate(wrong_psk)
+        let err = connect(limiter.clone(), wrong_psk)
             .await
             .expect_err("wrong PSK must fail");
         assert!(
@@ -231,10 +232,7 @@ async fn lockout_is_reported_with_a_retry_time() {
     }
 
     // Now locked out. Even the *correct* key must say "wait", not "wrong key".
-    let err = connect(limiter)
-        .authenticate(server_psk)
-        .await
-        .expect_err("locked out");
+    let err = connect(limiter, server_psk).await.expect_err("locked out");
     match err {
         netprov_client::ClientError::RateLimited {
             retry_after_seconds,
@@ -248,4 +246,30 @@ async fn lockout_is_reported_with_a_retry_time() {
         }
         other => panic!("expected RateLimited, got {other:?}"),
     }
+}
+
+/// #78: an idle lane is closed once the lease expires, so a silent or
+/// half-open TCP peer can't hold a server task forever.
+#[tokio::test(start_paused = true)]
+async fn idle_lane_is_closed_after_the_lease() {
+    let psk = [3u8; PSK_LEN];
+    let (server_io, client_io) = tokio::io::duplex(16 * 1024);
+    let server = tokio::spawn(run_server(
+        server_io,
+        ServerConfig {
+            psk,
+            peer_id: "idle".into(),
+        },
+        Arc::new(MockFacade::new()),
+        Arc::new(RateLimiter::with_defaults()),
+    ));
+    let _client = Client::connect(client_io, &psk).await.unwrap();
+    tokio::time::timeout(
+        netprov_server::server_loop::IDLE_LEASE + std::time::Duration::from_secs(1),
+        server,
+    )
+    .await
+    .expect("server closes the idle lane")
+    .unwrap()
+    .unwrap();
 }

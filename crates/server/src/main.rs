@@ -5,7 +5,7 @@ use netprov_server::MockFacade;
 use netprov_server::NmrsFacade;
 use netprov_server::keygen::{KeygenArgs, run_keygen};
 use netprov_server::logging::{log_startup_banner, spawn_dev_key_warn_loop};
-#[cfg(feature = "mock")]
+#[cfg(any(feature = "mock", feature = "live-ble"))]
 use netprov_server::server_loop::run_tcp_server;
 #[cfg(feature = "live-ble")]
 use netprov_server::{ClockFacade, TimedateFacade};
@@ -34,7 +34,7 @@ enum Cmd {
         #[arg(long, short = 'o')]
         out: Option<PathBuf>,
     },
-    /// (Dev only) Run the loopback TCP server against MockFacade.
+    /// (Dev only) Run the TCP lane against MockFacade.
     #[cfg(feature = "mock")]
     ServeTcp {
         #[arg(long, default_value = "127.0.0.1:9600")]
@@ -50,6 +50,11 @@ enum Cmd {
         /// Model string exposed in the Info characteristic.
         #[arg(long, default_value = "netprov-dev")]
         model: String,
+        /// Also serve the encrypted TCP lane on this address (e.g.
+        /// "0.0.0.0:9600"): the same session as BLE, once the device is on
+        /// the network. Off unless given.
+        #[arg(long)]
+        tcp_listen: Option<String>,
     },
 }
 
@@ -81,7 +86,11 @@ async fn main() -> anyhow::Result<()> {
             .await?;
         }
         #[cfg(feature = "live-ble")]
-        Cmd::ServeBle { adapter, model } => {
+        Cmd::ServeBle {
+            adapter,
+            model,
+            tcp_listen,
+        } => {
             let key = load_prod_or_dev_key()?;
             log_startup_banner(&key.source);
             let _warn = spawn_dev_key_warn_loop(key.source.clone());
@@ -93,7 +102,16 @@ async fn main() -> anyhow::Result<()> {
                 model,
                 adapter_name: adapter,
             };
-            let result = run_ble_server(cfg, facade, clock, rl, notify_ready).await;
+            let ble = run_ble_server(cfg, facade.clone(), clock, rl.clone(), notify_ready);
+            let result = match tcp_listen {
+                // Same facade and rate limiter as BLE: one lockout, one
+                // serialized NetworkManager.
+                Some(addr) => tokio::select! {
+                    r = ble => r,
+                    r = run_tcp_server(&addr, key.psk, facade, rl) => r,
+                },
+                None => ble.await,
+            };
             notify_stopping();
             result?;
         }

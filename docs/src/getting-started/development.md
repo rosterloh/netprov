@@ -16,7 +16,7 @@ cargo run -p netprov-server --bin netprovd -- serve-tcp --listen 127.0.0.1:9600
 In another terminal:
 
 ```bash
-cargo run -p netprov-client --features dev-tcp --bin netprov -- \
+cargo run -p netprov-client --features tcp --bin netprov -- \
   --key-path /tmp/netprov-key.bin --endpoint 127.0.0.1:9600 list
 ```
 

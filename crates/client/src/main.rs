@@ -2,7 +2,7 @@ use anyhow::Context;
 use anyhow::Result;
 use clap::Parser;
 use netprov_client::cli::Cli;
-#[cfg(any(feature = "ble", feature = "dev-tcp"))]
+#[cfg(any(feature = "ble", feature = "tcp"))]
 use netprov_client::commands::dispatch;
 use netprov_protocol::PSK_LEN;
 
@@ -67,22 +67,22 @@ async fn main() -> Result<()> {
         }
     }
 
-    #[cfg(feature = "dev-tcp")]
+    #[cfg(feature = "tcp")]
     {
         use netprov_client::Client;
 
         let sock = tokio::net::TcpStream::connect(&cli.endpoint)
             .await
             .with_context(|| format!("connect {}", cli.endpoint))?;
-        let mut client = Client::new(sock);
+        let mut client = Client::connect(sock, &psk).await.context("connect")?;
         client.authenticate(psk).await.context("authenticate")?;
         dispatch(&mut client, cli.command).await?;
         Ok(())
     }
 
-    #[cfg(not(feature = "dev-tcp"))]
+    #[cfg(not(feature = "tcp"))]
     {
-        anyhow::bail!("TCP transport requires building with --features dev-tcp")
+        anyhow::bail!("TCP transport requires building with --features tcp")
     }
 }
 

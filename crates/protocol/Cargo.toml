@@ -13,6 +13,7 @@ ciborium.workspace = true
 thiserror.workspace = true
 hmac.workspace = true
 sha2.workspace = true
+snow.workspace = true
 subtle.workspace = true
 ipnet = { workspace = true, features = ["serde"] }
 tokio = { workspace = true, features = ["io-util"] }

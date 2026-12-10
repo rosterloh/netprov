@@ -25,8 +25,8 @@ Much of the code is behind features, so a plain `cargo build`/`cargo test` does
 
 - `netprov-server`: `mock` (default), `live-nm` (real NetworkManager),
   `live-ble` (real BlueZ; implies `live-nm`), `live-nm-destructive`.
-- `netprov-sdk`: `ble`, `ble-btleplug`, `dev-tcp`.
-- `netprov-client`: `ble`, `ble-btleplug`, `dev-tcp`, `loopback`.
+- `netprov-sdk`: `ble`, `ble-btleplug`, `tcp`.
+- `netprov-client`: `ble`, `ble-btleplug`, `tcp`, `loopback`.
 - `netprov-app`: `desktop`.
 
 The BLE server code (`crates/server/src/ble/**`) only compiles under

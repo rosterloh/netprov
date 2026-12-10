@@ -33,8 +33,8 @@ directly once built.
 > so a plain Cargo binary loads no stylesheet. Use `dx` (or the bundle it
 > produces) for anything you intend to look at.
 
-The app communicates with target devices over BLE. TCP remains a development
-and protocol-regression path.
+The app communicates with target devices over BLE only; the
+[TCP lane](./tcp-lane.md) is CLI-only for now.
 
 ## Startup
 

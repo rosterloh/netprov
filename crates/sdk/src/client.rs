@@ -3,42 +3,58 @@ use async_trait::async_trait;
 use netprov_protocol::*;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-/// Length-prefixed TCP client used for development and tests.
-///
-/// Production clients should prefer the BLE transport.
+/// Client for the TCP lane: the same session as BLE, over an encrypted
+/// stream (see `netprov_protocol::transport`).
 pub struct TcpClient<IO> {
-    r: tokio::io::ReadHalf<IO>,
-    w: tokio::io::WriteHalf<IO>,
+    stream: NoiseStream<IO>,
     next_id: u16,
     authenticated: bool,
 }
 
-impl<IO: AsyncRead + AsyncWrite> TcpClient<IO> {
-    pub fn new(io: IO) -> Self {
-        let (r, w) = tokio::io::split(io);
-        Self {
-            r,
-            w,
+impl<IO: AsyncRead + AsyncWrite + Unpin> TcpClient<IO> {
+    /// Runs the PSK-keyed encryption handshake over `io`. Call
+    /// [`ProvisioningClient::authenticate`] next, as on BLE.
+    pub async fn connect(io: IO, psk: &Psk) -> Result<Self, SdkError> {
+        let stream = tokio::time::timeout(CLIENT_TIMEOUT, NoiseStream::connect(io, psk))
+            .await
+            .map_err(|_| SdkError::Timeout(CLIENT_TIMEOUT))?
+            .map_err(|e| match e {
+                // The server hangs up on a handshake it cannot decrypt: our
+                // PSK is wrong (or this host is locked out).
+                TransportError::Io(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    SdkError::AuthFailed
+                }
+                // Its reply didn't decrypt: it doesn't hold our PSK.
+                TransportError::Noise(_) => SdkError::ServerAuthFailed,
+                e => e.into(),
+            })?;
+        Ok(Self {
+            stream,
             next_id: 1,
             authenticated: false,
-        }
+        })
     }
 
     async fn send(&mut self, env: Envelope) -> Result<(), SdkError> {
         let bytes = encode(&env)?;
-        write_message(&mut self.w, &bytes).await?;
+        self.stream.send(&bytes).await?;
         Ok(())
     }
 
     async fn recv(&mut self) -> Result<Envelope, SdkError> {
-        let bytes = read_message(&mut self.r).await?;
+        let bytes = self.stream.recv().await?;
         Ok(decode(&bytes)?)
     }
 }
 
 impl<IO> TcpClient<IO>
 where
-    IO: AsyncRead + AsyncWrite + Send,
+    IO: AsyncRead + AsyncWrite + Send + Unpin,
 {
     pub async fn authenticate(&mut self, psk: Psk) -> Result<(), SdkError> {
         <Self as ProvisioningClient>::authenticate(self, psk).await
@@ -52,7 +68,7 @@ where
 #[async_trait]
 impl<IO> ProvisioningClient for TcpClient<IO>
 where
-    IO: AsyncRead + AsyncWrite + Send,
+    IO: AsyncRead + AsyncWrite + Send + Unpin,
 {
     async fn authenticate(&mut self, psk: Psk) -> Result<(), SdkError> {
         // `recv()` blocks forever on a silent peer, so bound the whole
@@ -136,15 +152,26 @@ where
 mod tests {
     use super::*;
 
+    /// Connects to a peer that completes the encryption handshake and then
+    /// says nothing. The server stream is returned so it stays open: the
+    /// client's read parks pending rather than hitting EOF.
+    async fn silent_peer() -> (
+        TcpClient<tokio::io::DuplexStream>,
+        NoiseStream<tokio::io::DuplexStream>,
+    ) {
+        let psk = [0u8; PSK_LEN];
+        let (client_io, server_io) = tokio::io::duplex(1024);
+        let server = tokio::spawn(async move { NoiseStream::accept(server_io, &psk).await });
+        let client = TcpClient::connect(client_io, &psk).await.unwrap();
+        (client, server.await.unwrap().unwrap())
+    }
+
     /// A silent peer must not hang the client forever: `request` returns
     /// `SdkError::Timeout` once the client deadline elapses. `start_paused`
     /// auto-advances virtual time to the timer, so the test is instant.
     #[tokio::test(start_paused = true)]
     async fn request_times_out_when_peer_is_silent() {
-        // The far end is held open (never written to, never dropped) so the
-        // read parks pending rather than hitting EOF.
-        let (client_io, _server_io) = tokio::io::duplex(1024);
-        let mut client = TcpClient::new(client_io);
+        let (mut client, _server) = silent_peer().await;
 
         let err = client
             .request(Op::ListInterfaces)
@@ -159,13 +186,26 @@ mod tests {
     /// The same deadline guards the auth handshake.
     #[tokio::test(start_paused = true)]
     async fn authenticate_times_out_when_peer_is_silent() {
-        let (client_io, _server_io) = tokio::io::duplex(1024);
-        let mut client = TcpClient::new(client_io);
+        let (mut client, _server) = silent_peer().await;
 
         let err = client
             .authenticate([0u8; PSK_LEN])
             .await
             .expect_err("silent peer must not resolve");
+        assert!(
+            matches!(err, SdkError::Timeout(_)),
+            "expected Timeout, got {err:?}"
+        );
+    }
+
+    /// So does the encryption handshake.
+    #[tokio::test(start_paused = true)]
+    async fn connect_times_out_when_peer_is_silent() {
+        let (client_io, _server_io) = tokio::io::duplex(1024);
+        let err = TcpClient::connect(client_io, &[0u8; PSK_LEN])
+            .await
+            .err()
+            .expect("silent peer must not resolve");
         assert!(
             matches!(err, SdkError::Timeout(_)),
             "expected Timeout, got {err:?}"

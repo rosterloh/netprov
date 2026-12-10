@@ -49,8 +49,9 @@ pub struct Cli {
     )]
     pub key_path: PathBuf,
 
-    /// TCP endpoint for the dev/test loopback transport. Requires the
-    /// `dev-tcp` feature.
+    /// TCP endpoint of the encrypted TCP lane (`netprovd serve-ble
+    /// --tcp-listen`, or `serve-tcp` for development). Requires the `tcp`
+    /// feature.
     #[arg(long, env = "NETPROV_ENDPOINT", default_value = "127.0.0.1:9600")]
     pub endpoint: String,
 

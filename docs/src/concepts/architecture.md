@@ -52,3 +52,8 @@ the device is not enough to drive someone else's session.
 An active MITM can observe the pre-authentication exchange during Just Works
 pairing, including the public challenge nonce, but cannot issue commands or
 impersonate a device without the PSK.
+
+The optional [TCP lane](../guides/tcp-lane.md) has no link-layer encryption,
+so it first runs a `Noise_NNpsk0` handshake keyed from the same PSK. Only a
+peer holding the PSK completes it, so a relay in the middle cannot read the
+session, and the HMAC handshake above then runs inside the encrypted stream.

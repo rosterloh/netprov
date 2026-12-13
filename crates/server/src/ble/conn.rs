@@ -34,7 +34,8 @@ pub type NotifyRx = mpsc::Receiver<(String, Vec<u8>)>;
 
 /// Notify queue depth: enough frames for one maximum-size message at the
 /// 20-byte BLE value floor (23-byte ATT MTU minus the 3-byte ATT header).
-pub const NOTIFY_QUEUE_FRAMES: usize = MAX_MESSAGE_SIZE.div_ceil(20 - FRAME_HEADER_LEN);
+pub const NOTIFY_QUEUE_FRAMES: usize =
+    MAX_MESSAGE_SIZE.div_ceil(netprov_protocol::MIN_VALUE_LEN - FRAME_HEADER_LEN);
 
 /// Time-write outcome, mirroring `AuthOutcome`'s separation of *why* a
 /// privileged write was refused (the same reasoning as #18, applied to the

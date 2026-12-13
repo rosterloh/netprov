@@ -14,7 +14,7 @@ ble = ["dep:bluer", "dep:btleplug", "dep:uuid", "dep:futures-util"]
 # Force the btleplug backend on Linux too. Only useful for cross-backend
 # testing and CI coverage — the `bluer` path stays the Linux default.
 ble-btleplug = ["ble"]
-dev-tcp = []
+tcp = []
 
 [dependencies]
 netprov-protocol = { path = "../protocol" }

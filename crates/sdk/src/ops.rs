@@ -9,7 +9,7 @@ use std::time::Duration;
 /// Fresh client nonce for the mutual auth handshake. A predictable nonce would
 /// let a recorded server tag be replayed, so this must stay a CSPRNG — same
 /// source the server uses to mint its own nonce.
-#[cfg(any(feature = "ble", feature = "dev-tcp"))]
+#[cfg(any(feature = "ble", feature = "tcp"))]
 pub(crate) fn random_nonce() -> Nonce {
     let mut nonce: Nonce = [0u8; NONCE_LEN];
     rand::rng().fill_bytes(&mut nonce);

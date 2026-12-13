@@ -12,6 +12,7 @@
 - [BLE Clients](./guides/ble-clients.md)
 - [Desktop App](./guides/desktop-app.md)
 - [BLE Smoke Test](./guides/ble-smoke-test.md)
+- [TCP Lane](./guides/tcp-lane.md)
 
 # Concepts
 

@@ -6,6 +6,12 @@ All notable changes to this project are documented in this file. Format follows
 
 ## [Unreleased]
 
+### Added
+
+- TCP lane (#78): `netprovd serve-ble --tcp-listen <addr>` serves the same
+  session as BLE over the network: same PSK, HMAC handshake, operations and
+  lockout. It is off by default. See the TCP Lane guide.
+
 ### Security
 
 - `netprovd` now dispatches a Request write only when it comes from the peer
@@ -16,6 +22,10 @@ All notable changes to this project are documented in this file. Format follows
 
 ### Changed
 
+- TCP connections are now encrypted with a `Noise_NNpsk0` handshake keyed
+  from the PSK; the plaintext TCP transport is gone. A wrong key now fails at
+  `TcpClient::connect(io, &psk)` (replacing `TcpClient::new`), and the
+  `dev-tcp` feature of `netprov-sdk` and `netprov-client` is now `tcp`.
 - Desktop app discovery: the device key file is a visible field that says
   whether the file exists, the remembered device is shown in the list as "Last
   used", the Connect button names its target, Enter or a double-click on a

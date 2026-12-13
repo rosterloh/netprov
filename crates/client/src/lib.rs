@@ -2,7 +2,7 @@
 
 pub mod cli;
 pub mod commands;
-#[cfg(feature = "dev-tcp")]
+#[cfg(feature = "tcp")]
 pub use netprov_sdk::TcpClient as Client;
 #[cfg(feature = "ble")]
 pub use netprov_sdk::{BleClient, BleDevice, PeerId, parse_peer_id};

@@ -2,10 +2,12 @@ use crate::facade::NetworkFacade;
 use crate::rate_limit::{CheckResult, RateLimiter};
 use crate::session::{AuthOutcome, Session};
 use netprov_protocol::*;
-use netprov_protocol::{TransportError, read_message, write_message};
+use netprov_protocol::{NoiseStream, TransportError};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, ToSocketAddrs};
+use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
 #[derive(Debug, thiserror::Error)]
@@ -15,6 +17,10 @@ pub enum ServerError {
     #[error("decode: {0}")]
     Decode(#[from] CodecError),
 }
+
+/// The lane closes when no message arrives for this long, handshake
+/// included, so an idle or half-open connection doesn't hold a task forever.
+pub const IDLE_LEASE: Duration = Duration::from_secs(300);
 
 pub struct ServerConfig {
     pub psk: Psk,
@@ -31,17 +37,38 @@ where
     F: NetworkFacade + 'static,
     IO: AsyncRead + AsyncWrite + Unpin,
 {
-    let (mut r, mut w) = tokio::io::split(io);
+    let mut stream = match timeout(IDLE_LEASE, NoiseStream::accept(io, &cfg.psk)).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(TransportError::Noise(_))) => {
+            // Counts like a wrong HMAC tag: same peer, same lockout.
+            warn!(peer = %cfg.peer_id, "noise handshake failed (wrong PSK?)");
+            rate_limiter.record_failure(&cfg.peer_id);
+            return Ok(());
+        }
+        Ok(Err(TransportError::Io(e))) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+            debug!("peer closed connection during handshake");
+            return Ok(());
+        }
+        Ok(Err(e)) => return Err(e.into()),
+        Err(_) => {
+            debug!(peer = %cfg.peer_id, "handshake timed out");
+            return Ok(());
+        }
+    };
     let mut session = Session::new(cfg.psk, cfg.peer_id.clone(), facade, rate_limiter.clone());
 
     loop {
-        let bytes = match read_message(&mut r).await {
-            Ok(b) => b,
-            Err(TransportError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+        let bytes = match timeout(IDLE_LEASE, stream.recv()).await {
+            Ok(Ok(b)) => b,
+            Ok(Err(TransportError::Io(e))) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                 debug!("peer closed connection");
                 return Ok(());
             }
-            Err(e) => return Err(e.into()),
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => {
+                info!(peer = %cfg.peer_id, "idle lease expired; closing");
+                return Ok(());
+            }
         };
         let env: Envelope = decode(&bytes)?;
 
@@ -89,7 +116,7 @@ where
         };
 
         let out = encode(&reply)?;
-        write_message(&mut w, &out).await?;
+        stream.send(&out).await?;
     }
 }
 
@@ -104,12 +131,14 @@ where
     A: ToSocketAddrs,
 {
     let listener = TcpListener::bind(addr).await?;
-    info!(addr = %listener.local_addr()?, "netprov tcp loopback listener");
+    info!(addr = %listener.local_addr()?, "netprov tcp lane listening");
     loop {
         let (sock, peer) = listener.accept().await?;
         let facade = facade.clone();
         let rl = rate_limiter.clone();
-        let peer_id = peer.to_string();
+        // Keyed by IP, not IP:port, so failed handshakes from one host
+        // accumulate across reconnects.
+        let peer_id = peer.ip().to_string();
         tokio::spawn(async move {
             if let Err(e) = run_server(
                 sock,

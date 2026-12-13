@@ -79,5 +79,8 @@ request until the server proves that it holds the PSK.
 - Requests timing out while the daemon logs `dropping notify frame for inactive
   peer`: clear stale CoreBluetooth notification state by power-cycling
   Bluetooth when testing an older client.
+- The daemon logs `notify queue full; dropping slow peer's session` and the
+  client sees a disconnect: the client kept sending requests without reading
+  replies. It must reconnect and authenticate again.
 - Slow macOS round trips are expected at the 20-byte ATT floor. Raise
   `NETPROV_BLE_MAX_FRAGMENT` only when the peer supports a larger value.

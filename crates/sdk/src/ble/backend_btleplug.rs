@@ -20,7 +20,7 @@
 //!    fragmentation falls back to a conservative 20-byte value length unless
 //!    [`super::MAX_FRAGMENT_ENV`] says otherwise.
 
-use super::{ATT_HEADER_LEN, BleDevice, PeerId, resolve_max_fragment};
+use super::{BleDevice, PeerId, resolve_max_fragment};
 use crate::ops::{CLIENT_TIMEOUT, ProvisioningClient, SET_TIME_TIMEOUT, SdkError, random_nonce};
 use async_trait::async_trait;
 use btleplug::api::{
@@ -220,7 +220,7 @@ impl BleClient {
 
     /// Per-frame BLE value length for request writes.
     fn max_fragment(&self) -> usize {
-        resolve_max_fragment((self.peripheral.mtu() as usize).saturating_sub(ATT_HEADER_LEN))
+        resolve_max_fragment(self.peripheral.mtu() as usize)
     }
 
     /// Drops the link.

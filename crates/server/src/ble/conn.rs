@@ -92,8 +92,8 @@ pub struct PeerSession<F: NetworkFacade> {
     pub reassembler: Mutex<Reassembler>,
     pub notify_tx: NotifyTx,
     pub model: String,
-    /// Notify-side fragment ceiling, set from the `CharacteristicWriter`'s
-    /// negotiated MTU once the peer subscribes (see `run_ble_server`).
+    /// Notify-side fragment ceiling, set to `notify_value_len` of the
+    /// `CharacteristicWriter`'s ATT MTU once the peer subscribes.
     /// Defaults to `MAX_FRAME_LEN` so a response dispatched before subscribe
     /// completes still fragments to a safe ceiling.
     pub mtu: AtomicUsize,
@@ -421,6 +421,43 @@ mod tests {
             }
         }
         panic!("server produced no response");
+    }
+
+    /// A multi-fragment reply at a real ATT MTU must fit BlueZ's per-notify
+    /// value limit (MTU−3, 512 cap) and still reassemble (#77).
+    #[test]
+    fn multi_fragment_reply_fits_notify_value_len() {
+        use netprov_protocol::{OpResult, Security, WifiNetwork, notify_value_len};
+        let networks: Vec<WifiNetwork> = (0..40)
+            .map(|i| WifiNetwork {
+                ssid: format!("network-{i:02}-with-a-long-ssid"),
+                signal: Some(50),
+                security: Some(Security::Wpa2Psk),
+                bssid: format!("de:ad:be:ef:00:{i:02x}"),
+            })
+            .collect();
+        for att_mtu in [247, 517] {
+            let (peer, mut notify_rx) = new_peer();
+            let limit = notify_value_len(att_mtu);
+            peer.set_mtu(limit);
+            peer.emit_response(Response {
+                request_id: 7,
+                result: Ok(OpResult::WifiNetworks(networks.clone())),
+            });
+            let frames: Vec<_> = std::iter::from_fn(|| notify_rx.try_recv().ok()).collect();
+            assert!(
+                frames.len() > 1,
+                "reply must span fragments at MTU {att_mtu}"
+            );
+            assert!(frames.iter().all(|(_, f)| f.len() <= limit));
+            let mut reassembler = Reassembler::new(MAX_MESSAGE_SIZE);
+            let msg = frames
+                .into_iter()
+                .find_map(|(_, f)| reassembler.push(parse_frame(&f).unwrap()).unwrap())
+                .expect("reply reassembles");
+            let resp = decode_response(&msg).unwrap();
+            assert_eq!(resp.result, Ok(OpResult::WifiNetworks(networks.clone())));
+        }
     }
 
     /// A well-framed but undecodable request (valid framing, garbage CBOR)
